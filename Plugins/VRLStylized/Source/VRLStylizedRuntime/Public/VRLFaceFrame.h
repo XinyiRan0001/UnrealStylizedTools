@@ -24,6 +24,7 @@ public:
     UPROPERTY() int32 HairSlot=INDEX_NONE;
     UPROPERTY() TObjectPtr<class UTextureRenderTarget2D> EditorMask;
     bool IsCapturingHair() const {return Capture!=nullptr;}
+    UPROPERTY(VisibleInstanceOnly,Category="Hair Normals") TArray<TSoftObjectPtr<class UMeshComponent>> NormalReceivers;
     bool Refresh();
     bool Detect();
     virtual void OnRegister() override;
@@ -44,5 +45,6 @@ private:
     uint64 CaptureFrame=MAX_uint64;
     void StopHair();
     bool UpdateHair(const FVector& Origin,const FVector& Right,const FVector& Forward);
+    TMap<TWeakObjectPtr<UMeshComponent>,TArray<float>> SavedNormals;
     void ClearFrame();
 };

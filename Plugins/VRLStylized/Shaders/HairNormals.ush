@@ -1,0 +1,17 @@
+// VRL Shared normals begin
+// Imported hair cards can have normals opposite their visible side.
+// Orient before lighting so MatCap, strand visibility and rim agree.
+if(HairEnabled>.5 && dot(NormalWS,Parameters.CameraVector)<0) NormalWS=-NormalWS;
+[branch] if(HairEnabled>.5 && HairNormalSmooth>0 && dot(HairAxisR.rgb,HairAxisR.rgb)>1.e-6 && dot(HairAxisF.rgb,HairAxisF.rgb)>.5){
+    float eyeSpan=length(HairAxisR.rgb);
+    float3 hRight=HairAxisR.rgb/eyeSpan;
+    float3 hFront=normalize(HairAxisF.rgb);
+    float3 hUp=cross(hFront,hRight);
+    float3 fromCenter=(HairOffsetWS-HairOrigin.rgb)/eyeSpan-hUp*HairCenterHeight-hFront*HairCenterDepth;
+    float3 grad=hRight*dot(fromCenter,hRight)
+        +hUp*dot(fromCenter,hUp)/max(.01,HairHeightRatio*HairHeightRatio)
+        +hFront*dot(fromCenter,hFront)/max(.01,HairDepthRatio*HairDepthRatio);
+    float3 blended=lerp(NormalWS,grad/max(length(grad),1.e-6),saturate(HairNormalSmooth));
+    if(dot(blended,blended)>1.e-6) NormalWS=normalize(blended);
+}
+// VRL Shared normals end

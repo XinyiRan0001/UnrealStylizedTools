@@ -43,7 +43,15 @@ float mapValue=Texture2DSampleLevel(ProjectedSDF,ProjectedSDFSampler,faceUV,0).r
 float signedFace=dot(axes,float2(mapValue,1-faceUV.y)-.5)/max(length(axes),.00001)
     +.8*fLight/max(.001,length(float3(axes,fLight)))+FaceOffset;
 float faceSpan=length(float2(ddx(signedFace),ddy(signedFace)));
-float faceFeather=max(FaceSoftness,.75*faceSpan+.0001);
+if(LineWidth>0){
+    float2 h=float2(.012,0);
+    float2 grad=float2(
+        Texture2DSampleLevel(ProjectedSDF,ProjectedSDFSampler,saturate(faceUV+h.xy),0).r-Texture2DSampleLevel(ProjectedSDF,ProjectedSDFSampler,saturate(faceUV-h.xy),0).r,
+        Texture2DSampleLevel(ProjectedSDF,ProjectedSDFSampler,saturate(faceUV+h.yx),0).r-Texture2DSampleLevel(ProjectedSDF,ProjectedSDFSampler,saturate(faceUV-h.yx),0).r);
+    grad=(grad*(axes.x/(2*h.x))-float2(0,axes.y))/max(length(axes),.00001);
+    faceSpan=length(float2(dot(grad,ddx(faceUV)),dot(grad,ddy(faceUV))));
+}
+float faceFeather=max(FaceSoftness,.001);
 float sdfBand=smoothstep(-faceFeather,faceFeather,signedFace);
 sdfBand=lerp(1,sdfBand,smoothstep(.01,.1,length(float3(axes,fLight))));
 lightBand=lerp(lightBand,sdfBand,faceMix);
@@ -58,26 +66,29 @@ ramp=lerp(ramp,float3(1,.88,.72),saturate((u-k1)/(k2-k1)));
 ramp=lerp(ramp,1,saturate((u-k2)/(1-k2)));
 ramp=pow((ramp+.055)/1.055,2.4);
 float3 palette=lerp(lerp(ShadowTint.rgb,1,lightBand),ramp,RampStrength);
+float scatterAmount=Scatter;
 float wrap=1-smoothstep(0,max(SkinWidth,.001),abs(dist)*2);
 float edge=1-saturate(dot(normal,normalize(ViewWS)));
-float trans=(1-faceMix)*ThinMap.r*Transmission*saturate(-ndl)*edge*edge;
-float3 skinRGB=baseRGB*(KeyStrength*(palette+Warmth.rgb*(Scatter*wrap+trans))+Fill);
+float trans=ThinMap.r*Transmission*saturate(-ndl)*edge*edge;
+float3 skinRGB=baseRGB*(KeyStrength*(palette+Warmth.rgb*(scatterAmount*wrap+trans))+Fill);
 if (SkinMode>.5) {
     float3 darkRGB=lerp(baseRGB*palette,ArtShadow.rgb,ShadowOverride);
     float3 lightRGB=baseRGB*ArtLight.rgb;
-    skinRGB=KeyStrength*(lerp(darkRGB,lightRGB,lightBand)+baseRGB*Warmth.rgb*(Scatter*wrap+trans))+baseRGB*Fill;
+    skinRGB=KeyStrength*(lerp(darkRGB,lightRGB,lightBand)+baseRGB*Warmth.rgb*(scatterAmount*wrap+trans))+baseRGB*Fill;
 }
-float radius=max(.5,LineWidth*.5);
+float widthPx=LineWidth;
+float opacity=LineOpacity;
+float radius=max(.5,widthPx*.5);
 float softnessPx=.5+radius*LineFeather;
 float px=abs(dist)/max(slope,.00001);
 float lineMask=step(.00001,slope)*(1-smoothstep(radius-softnessPx,radius+softnessPx,px));
-skinRGB=lerp(skinRGB,LineColor.rgb,lineMask*LineOpacity*saturate(LineWidth));
+skinRGB=lerp(skinRGB,LineColor.rgb,lineMask*opacity*saturate(widthPx));
 int dbg=(int)round(DebugView)-9300;
 if(dbg==1) return baseRGB;
 if(dbg==2) return normal*.5+.5;
 if(dbg==3) return lightBand.xxx;
 if(dbg==4) return ramp;
-if(dbg==5) return (lineMask*saturate(LineWidth)).xxx;
+if(dbg==5) return (lineMask*opacity*saturate(widthPx)).xxx;
 if(dbg==7) return faceRegion.xxx;
 if(dbg==8) return (faceRegion*sdfBand).xxx;
 if(dbg==6) return SkinMask.rrr;

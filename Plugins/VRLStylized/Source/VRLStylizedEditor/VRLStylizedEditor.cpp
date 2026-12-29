@@ -17,6 +17,8 @@
 #include "Framework/MultiBox/MultiBoxBuilder.h"
 #include "Misc/ConfigCacheIni.h"
 #include "Engine/Texture2D.h"
+#include "ContentBrowserModule.h"
+#include "IContentBrowserSingleton.h"
 #include "Engine/TextureRenderTarget2D.h"
 #include "Subsystems/EditorActorSubsystem.h"
 #include "Components/PrimitiveComponent.h"
@@ -520,6 +522,140 @@ class SPanelTools final : public SCompoundWidget
         GEditor->RedrawLevelEditingViewports();
         Status=TEXT("Baked ")+Source->GetOwner()->GetActorLabel()+TEXT(" to ")+Path+TEXT(". Save All to keep it.");
     }
+    UVRLFaceFrame* NormalFrame() const
+    {
+        if(!Mesh.IsValid()) return nullptr;
+        for(TObjectIterator<UVRLFaceFrame> It;It;++It)
+            if(It->GetWorld()==Mesh->GetWorld() && It->NormalReceivers.ContainsByPredicate(
+                [this](const auto& Ref){return Ref.Get()==Mesh.Get();})) return *It;
+        return nullptr;
+    }
+    void LinkNormals(UVRLFaceFrame* Frame,bool Remove=false)
+    {
+        auto* Part=Cast<UMeshComponent>(Mesh.Get());
+        auto* MI=Current();
+        if(!Part || !MI || GEditor->PlayWorld){Status=TEXT("Select a Toon hair slot in the editor.");return;}
+        auto* Existing=NormalFrame();
+        if(Remove){
+            if(!Existing){Status=TEXT("No shared head bound.");return;}
+            FScopedTransaction Tx(T(TEXT("Unbind hair normals")));
+            Existing->Modify();
+            Existing->NormalReceivers.RemoveAll([Part](const auto& Ref){return Ref.Get()==Part;});
+            Existing->Refresh();
+            Status=TEXT("Original mesh normals restored.");
+        }else{
+            if(!Frame || !Frame->Refresh()){
+                Status=TEXT("Pin the hair first. Select the calibrated head actor in the Outliner, then bind.");return;
+            }
+            if(Existing && Existing!=Frame){Status=TEXT("Unbind the previous head first.");return;}
+            if(!Existing){
+                const auto& Data=Part->GetCustomPrimitiveData().Data;
+                for(int32 I=0;I<12;++I) if(Data.IsValidIndex(I) && Data[I]!=0){
+                    Status=TEXT("Custom primitive data 0-11 is occupied. No change made.");return;
+                }
+            }
+            FScopedTransaction Tx(T(TEXT("Bind hair normals")));
+            Frame->Modify();
+            Frame->NormalReceivers.AddUnique(TSoftObjectPtr<UMeshComponent>(Part));
+            Frame->Refresh();
+            if(Read(TEXT("HairNormalSmooth"),-1)<=0) Write(TEXT("HairNormalSmooth"),-1,.65f);
+            Status=TEXT("Shared head: ")+Frame->GetOwner()->GetActorLabel()+TEXT(". Save All to keep this binding.");
+        }
+        GEditor->RedrawLevelEditingViewports();
+    }
+    void SpecPreset(int32 Index)
+    {
+        auto* MI=Current();
+        if(!MI || Read(TEXT("HairEnabled"),-1)>.5f) return;
+        struct FSpecStyle { float R,G,B,Intensity,Size,Softness; };
+        static const FSpecStyle Styles[]={
+            {1,.88f,.84f,.16f,.17f,.65f},
+            {.88f,.92f,1,.10f,.38f,.85f},
+            {1,1,1,1.1f,.24f,.08f}
+        };
+        if(Index<0 || Index>=3) return;
+        const auto& S=Styles[Index];
+        auto Linear=[](float X){return FMath::Pow((X+.055f)/1.055f,2.4f);};
+        FScopedTransaction Tx(T(TEXT("Apply stylized specular preset")));
+        MI->Modify();
+        MI->SetVectorParameterValueEditorOnly(FMaterialParameterInfo(TEXT("SpecTint")),FLinearColor(Linear(S.R),Linear(S.G),Linear(S.B)));
+        MI->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(TEXT("SpecIntensity")),S.Intensity);
+        MI->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(TEXT("SpecSize")),S.Size);
+        MI->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(TEXT("SpecFeather")),S.Softness);
+        MI->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(TEXT("StylizedSpecular")),1.f);
+        MI->PostEditChange();
+        GEditor->RedrawLevelEditingViewports();
+        Status=TEXT("Specular preset applied. Mask and light source preserved.");
+    }
+
+    void AssignSurfaceTexture(const FString& Sample,FName Key=TEXT("MatCapMap"))
+    {
+        auto* MI=Current();
+        if(!MI){Status=TEXT("Choose a Toon material slot first.");return;}
+        UTexture2D* Tex=nullptr;
+        const bool Mask=Key!=TEXT("MatCapMap");
+        if(!Sample.IsEmpty()){
+            const FString Name=Mask?TEXT("T_HairWhite"):FString(TEXT("T_MatCap"))+Sample;
+            Tex=LoadObject<UTexture2D>(nullptr,*(TEXT("/Game/VRL/")+Name+TEXT(".")+Name));
+        }else{
+            TArray<FAssetData> Assets;
+            FModuleManager::LoadModuleChecked<FContentBrowserModule>("ContentBrowser").Get().GetSelectedAssets(Assets);
+            if(Assets.Num()==1) Tex=Cast<UTexture2D>(Assets[0].GetAsset());
+        }
+        if(!Tex){Status=Sample.IsEmpty()?TEXT("Select one Texture2D in the Content Browser."):TEXT("Run the MatCap material upgrade to install presets.");return;}
+        if(Tex->CompressionSettings==TC_Normalmap || (Mask && Tex->SRGB)){
+            Status=TEXT("Use a color texture for MatCap or a linear mask with sRGB off.");return;
+        }
+        FScopedTransaction Tx(T(TEXT("Assign Toon texture")));
+        MI->Modify();
+        MI->SetTextureParameterValueEditorOnly(FMaterialParameterInfo(Key),Tex);
+        if(!Mask) MI->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(TEXT("MatCapEnabled")),1.f);
+        MI->PostEditChange();
+        GEditor->RedrawLevelEditingViewports();
+        Status=TEXT("Assigned ")+Tex->GetName()+TEXT(". Save All to keep changes.");
+    }
+
+    void HairTexture(bool Flow,bool Clear,bool Generate=false)
+    {
+        auto* MI=Current();
+        if(!MI){Status=TEXT("Apply Toon to the hair slot first.");return;}
+        FScopedTransaction Tx(T(TEXT("Change hair texture")));
+        UTexture2D* Tex=nullptr;
+        if(Generate){
+            constexpr int N=128;
+            TArray<FColor> Pixels;
+            Pixels.Reserve(N*N);
+            for(int Y=0;Y<N;++Y) for(int X=0;X<N;++X){
+                float Angle=.65f*FMath::Sin(2.f*PI*(2*X+Y)/N);
+                Pixels.Add(FLinearColor(.5f+.5f*FMath::Sin(Angle),.5f+.5f*FMath::Cos(Angle),0,1).ToFColor(false));
+            }
+            FString Path,Name;
+            FAssetToolsModule::GetModule().Get().CreateUniqueAssetName(TEXT("/Game/VRL/T_HairFlow"),TEXT(""),Path,Name);
+            Tex=NewObject<UTexture2D>(CreatePackage(*Path),*Name,RF_Public|RF_Standalone|RF_Transactional);
+            Tex->Source.Init(N,N,1,1,TSF_BGRA8,reinterpret_cast<uint8*>(Pixels.GetData()));
+            Tex->SRGB=false;
+            Tex->CompressionSettings=TC_VectorDisplacementmap;
+            Tex->PostEditChange();
+            FAssetRegistryModule::AssetCreated(Tex);
+            Tex->MarkPackageDirty();
+        }else if(Clear){
+            Tex=LoadObject<UTexture2D>(nullptr,Flow?TEXT("/Game/VRL/T_HairNeutral.T_HairNeutral"):TEXT("/Game/VRL/T_HairWhite.T_HairWhite"));
+        }else{
+            TArray<FAssetData> SelectedTextures;
+            FModuleManager::LoadModuleChecked<FContentBrowserModule>("ContentBrowser").Get().GetSelectedAssets(SelectedTextures);
+            if(SelectedTextures.Num()==1) Tex=Cast<UTexture2D>(SelectedTextures[0].GetAsset());
+        }
+        if(!Tex){Status=TEXT("Select a Texture2D in the Content Browser.");return;}
+        if(Tex->SRGB || Tex->CompressionSettings==TC_Normalmap){
+            Status=TEXT("Use linear data. Disable sRGB and use Default compression on a copy of the texture.");return;
+        }
+        MI->Modify();
+        MI->SetTextureParameterValueEditorOnly(FMaterialParameterInfo(Flow?TEXT("HairFlow"):TEXT("HairMask")),Tex);
+        if(Flow) MI->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(TEXT("HairFlowStrength")),Clear?0.f:1.f);
+        MI->PostEditChange();
+        GEditor->RedrawLevelEditingViewports();
+        Status=TEXT("Assigned ")+Tex->GetName()+TEXT(". Save All to keep changes.");
+    }
     void CopyLight()
     {
         auto* MI=Current();
@@ -617,7 +753,7 @@ public:
         MI->GetAllScalarParameterInfo(Infos,Ids);
         for(auto& Info:Infos)
         {
-            if(Info.Name.ToString().StartsWith(TEXT("Fringe")) || Info.Name.ToString().StartsWith(TEXT("Sun")) || Info.Name.ToString().StartsWith(TEXT("Socket")) || Info.Name==TEXT("DebugView") || Info.Name.ToString().StartsWith(TEXT("Face"))) continue;
+            if(Info.Name==TEXT("StylizedSpecular") || Info.Name.ToString().StartsWith(TEXT("Spec")) || Info.Name.ToString().StartsWith(TEXT("MatCap")) || Info.Name.ToString().StartsWith(TEXT("Hair")) || Info.Name.ToString().StartsWith(TEXT("Fringe")) || Info.Name.ToString().StartsWith(TEXT("Sun")) || Info.Name.ToString().StartsWith(TEXT("Socket")) || Info.Name==TEXT("DebugView") || Info.Name.ToString().StartsWith(TEXT("Face"))) continue;
             float X=0;
             if(Save && MI->GetScalarParameterValue(Info,X)) GConfig->SetFloat(TEXT("VRLSkin"),*Info.Name.ToString(),X,GEditorPerProjectIni);
             if(!Save && GConfig->GetFloat(TEXT("VRLSkin"),*Info.Name.ToString(),X,GEditorPerProjectIni)) MI->SetScalarParameterValueEditorOnly(Info,X);
@@ -712,8 +848,12 @@ public:
         {
             Box->AddSlot().AutoHeight().Padding(2,3)
             [SNew(SHorizontalBox)
-                +SHorizontalBox::Slot().VAlign(VAlign_Center)[SNew(STextBlock).Text(T(Label))]
-                +SHorizontalBox::Slot()[SNew(SSpinBox<float>).MinValue(Min).MaxValue(Max).Delta(Param==TEXT("ShadowSteps")?1.f:Param==TEXT("SocketAngle")?.5f:.005f)
+                +SHorizontalBox::Slot().VAlign(VAlign_Center)[SNew(STextBlock).Text_Lambda([this,Param,Title=T(Label)](){
+                    return Param==TEXT("Softness") && IsBody() ? T(TEXT("Body Shadow Softness")) : Title;
+                })]
+                +SHorizontalBox::Slot()[SNew(SSpinBox<float>).MinValue(Min).MaxValue_Lambda([this,Param,Max]()->TOptional<float>{
+                    return Param==TEXT("Softness") && IsBody() ? .5f : Max;
+                }).Delta(Param==TEXT("ShadowSteps")?1.f:(Param==TEXT("SocketAngle") || Param==TEXT("MatCapRotation"))?.5f:.005f)
                     .IsEnabled_Lambda([this,Param,SkinOnly](){auto* MI=Edited(Param); return MI && (!SkinOnly || IsBody()) && (Param!=TEXT("BaseTint") || MI->GetMaterial()->GetName()!=TEXT("M_VRLToon"));})
                     .Value_Lambda([this,Param,Channel](){return Read(Param,Channel);})
                     .OnBeginSliderMovement_Lambda([this](){
@@ -770,6 +910,144 @@ public:
         Section(1,TEXT("Base Shading"),TEXT("base color tint"));
         Help(TEXT("Edits affect the displayed material instance. Ctrl+Z undoes changes."));
         Swatch(TEXT("Base Color"),TEXT("BaseTint"));
+        Section(1,TEXT("MatCap"),TEXT("material capture pearl steel satin reflection tint rotation blend mask"));
+        Help(TEXT("Pick a preset or select a color texture in the Content Browser. Orbit the camera to see the reflection. Reduce Intensity when layering with Hair Shading."));
+        Box->AddSlot().AutoHeight()[SNew(SCheckBox)
+            .IsEnabled_Lambda([this](){return Current()!=nullptr;})
+            .IsChecked_Lambda([this](){return Read(TEXT("MatCapEnabled"),-1)>.5f?ECheckBoxState::Checked:ECheckBoxState::Unchecked;})
+            .OnCheckStateChanged_Lambda([this](ECheckBoxState State){Write(TEXT("MatCapEnabled"),-1,State==ECheckBoxState::Checked?1.f:0.f);})
+            [SNew(STextBlock).Text(T(TEXT("Enable MatCap")))]];
+        auto CapLabel=[this,&Box](FName Key,FString Label){
+            Box->AddSlot().AutoHeight().Padding(2)[SNew(STextBlock).AutoWrapText(true).Text_Lambda([this,Key,Label](){
+                UTexture* Tex=nullptr;
+                if(auto* MI=Current()) MI->GetTextureParameterValue(FMaterialParameterInfo(Key),Tex);
+                return T(Label+(Tex?Tex->GetName():FString(TEXT("None"))));
+            })];
+        };
+        CapLabel(TEXT("MatCapMap"),TEXT("MatCap Texture   "));
+        Button(TEXT("Use Selected MatCap Texture"),[this](){AssignSurfaceTexture(TEXT(""));});
+        auto Samples=SNew(SHorizontalBox);
+        Box->AddSlot().AutoHeight()[Samples];
+        for(const TCHAR* Name:{TEXT("Pearl"),TEXT("Steel"),TEXT("Satin")})
+            Samples->AddSlot().Padding(1)[SNew(SButton).Text(T(Name)).HAlign(HAlign_Center)
+                .OnClicked_Lambda([this,Name](){AssignSurfaceTexture(Name);return FReply::Handled();})];
+        Help(TEXT("Blend Mode"));
+        auto Blends=SNew(SHorizontalBox);
+        Box->AddSlot().AutoHeight()[Blends];
+        int32 BlendIndex=0;
+        for(const TCHAR* Name:{TEXT("Add"),TEXT("Multiply"),TEXT("Replace")}){
+            const int32 I=BlendIndex++;
+            Blends->AddSlot().Padding(1)[SNew(SButton).Text(T(Name)).HAlign(HAlign_Center)
+                .IsEnabled_Lambda([this](){return Current()!=nullptr;})
+                .ButtonColorAndOpacity_Lambda([this,I](){return FSlateColor(FMath::RoundToInt(Read(TEXT("MatCapBlend"),-1))==I?FLinearColor(.15f,.4f,.72f):FLinearColor::White);})
+                .OnClicked_Lambda([this,I](){Write(TEXT("MatCapBlend"),-1,I);return FReply::Handled();})];
+        }
+        Field(TEXT("Intensity"),TEXT("MatCapIntensity"),0,1);
+        Swatch(TEXT("Tint"),TEXT("MatCapTint"));
+        Field(TEXT("Rotation (degrees)"),TEXT("MatCapRotation"),-180,180);
+        CapLabel(TEXT("MatCapMask"),TEXT("Mask (red channel)   "));
+        Help(TEXT("Use a linear mask with sRGB off. White reveals MatCap and black hides it."));
+        Button(TEXT("Use Selected MatCap Mask"),[this](){AssignSurfaceTexture(TEXT(""),TEXT("MatCapMask"));});
+        Button(TEXT("Clear MatCap Mask"),[this](){AssignSurfaceTexture(TEXT("White"),TEXT("MatCapMask"));});
+
+        Section(1,TEXT("Stylized Specular"),TEXT("highlight spot tint intensity size softness skin fabric metal mask"));
+        Box->AddSlot().AutoHeight()[SNew(STextBlock).AutoWrapText(true).Text_Lambda([this](){
+            if(!Current()) return T(TEXT("Select a Toon material slot first."));
+            if(Read(TEXT("HairEnabled"),-1)>.5f) return T(TEXT("Hair Shading takes priority. Turn it off below to use Stylized Specular."));
+            return T(TEXT("Try Metal on a curved surface. Orbit the camera or adjust Lighting > Light XYZ. Size widens the spot. MatCap stays independent."));
+        })];
+        auto SpecParent=Box;
+        Box=SNew(SVerticalBox).Visibility_Lambda([this](){return Current() && Read(TEXT("HairEnabled"),-1)<.5f?EVisibility::Visible:EVisibility::Collapsed;});
+        SpecParent->AddSlot().AutoHeight()[Box];
+        auto SpecToggle=[this,&Box](FName Param,FString Label){
+            Box->AddSlot().AutoHeight().Padding(2)[SNew(SCheckBox)
+                .IsChecked_Lambda([this,Param](){return Read(Param,-1)>.5f?ECheckBoxState::Checked:ECheckBoxState::Unchecked;})
+                .OnCheckStateChanged_Lambda([this,Param](ECheckBoxState State){Write(Param,-1,State==ECheckBoxState::Checked?1.f:0.f);})
+                [SNew(STextBlock).Text(T(Label))]];
+        };
+        SpecToggle(TEXT("StylizedSpecular"),TEXT("Enable Stylized Specular"));
+        auto SpecGroup=Box;
+        Box=SNew(SVerticalBox).Visibility_Lambda([this](){return Read(TEXT("StylizedSpecular"),-1)>.5f?EVisibility::Visible:EVisibility::Collapsed;});
+        SpecGroup->AddSlot().AutoHeight()[Box];
+        auto SpecStyles=SNew(SHorizontalBox);
+        Box->AddSlot().AutoHeight()[SpecStyles];
+        int32 SpecIndex=0;
+        for(const TCHAR* Name:{TEXT("Skin"),TEXT("Fabric"),TEXT("Metal")}){
+            const int32 I=SpecIndex++;
+            SpecStyles->AddSlot().Padding(1)[SNew(SButton).Text(T(Name)).HAlign(HAlign_Center)
+                .OnClicked_Lambda([this,I](){SpecPreset(I);return FReply::Handled();})];
+        }
+        SpecToggle(TEXT("SpecFollowSun"),TEXT("Follow Atmosphere Sun Light (Index 0)"));
+        Swatch(TEXT("Highlight Tint"),TEXT("SpecTint"));
+        Field(TEXT("Intensity"),TEXT("SpecIntensity"),0,2);
+        Field(TEXT("Size"),TEXT("SpecSize"),.01f,.7f);
+        Field(TEXT("Edge Softness"),TEXT("SpecFeather"),0,1);
+        CapLabel(TEXT("SpecMask"),TEXT("Specular Mask (R)   "));
+        Help(TEXT("Select a linear mask in the Content Browser. UV0 red controls coverage. White reveals highlights. Black hides them."));
+        Button(TEXT("Use Selected Specular Mask"),[this](){AssignSurfaceTexture(TEXT(""),TEXT("SpecMask"));});
+        Button(TEXT("Clear Specular Mask"),[this](){AssignSurfaceTexture(TEXT("White"),TEXT("SpecMask"));});
+
+        Section(1,TEXT("Hair Shading"),TEXT("strand highlights anisotropic flow mask ring secondary breakup"));
+        Help(TEXT("Choose a hair slot and apply Toon. Highlights follow the camera and Lighting > Light XYZ. Use local Z for upright strands. Shared instances affect all matching slots."));
+        Box->AddSlot().AutoHeight()[SNew(SCheckBox)
+            .IsEnabled_Lambda([this](){return Current()!=nullptr;})
+            .IsChecked_Lambda([this](){return Read(TEXT("HairEnabled"),-1)>.5f?ECheckBoxState::Checked:ECheckBoxState::Unchecked;})
+            .OnCheckStateChanged_Lambda([this](ECheckBoxState State){Write(TEXT("HairEnabled"),-1,State==ECheckBoxState::Checked?1.f:0.f);})
+            [SNew(STextBlock).Text(T(TEXT("Enable Hair Shading")))]];
+        auto HairParent=Box;
+        Box=SNew(SVerticalBox).Visibility_Lambda([this](){return Read(TEXT("HairEnabled"),-1)>.5f?EVisibility::Visible:EVisibility::Collapsed;});
+        HairParent->AddSlot().AutoHeight()[Box];
+        Box->AddSlot().AutoHeight()[SNew(SCheckBox)
+            .IsChecked_Lambda([this](){return Read(TEXT("HairFollowSun"),-1)>.5f?ECheckBoxState::Checked:ECheckBoxState::Unchecked;})
+            .OnCheckStateChanged_Lambda([this](ECheckBoxState State){Write(TEXT("HairFollowSun"),-1,State==ECheckBoxState::Checked?1.f:0.f);})
+            [SNew(STextBlock).Text(T(TEXT("Follow Atmosphere Sun Light (Index 0)")))]];
+        Help(TEXT("Hair Normal Smoothing"));
+        Help(TEXT("Pin the hair with Use selected model. Select the calibrated head in the Outliner and bind. Repeat for other pieces using the same head. Zero restores the original normals."));
+        Button(TEXT("Bind Selected Head"),[this](){
+            auto* A=GEditor->GetSelectedActors()->GetTop<AActor>();
+            LinkNormals(A?A->FindComponentByClass<UVRLFaceFrame>():nullptr);
+        });
+        Button(TEXT("Unbind Shared Head"),[this](){LinkNormals(nullptr,true);});
+        Field(TEXT("Hair Normal Smoothing"),TEXT("HairNormalSmooth"),0,1);
+        Field(TEXT("Center Height"),TEXT("HairCenterHeight"),-1,1);
+        Field(TEXT("Center Depth"),TEXT("HairCenterDepth"),-1,1);
+        Field(TEXT("Height Ratio"),TEXT("HairHeightRatio"),.4f,2.f);
+        Field(TEXT("Depth Ratio"),TEXT("HairDepthRatio"),.4f,2.f);
+        Help(TEXT("1   Strand Highlights"));
+        Field(TEXT("Strand Direction X (Local)"),TEXT("HairDirection"),-1,1,0);
+        Field(TEXT("Strand Direction Y"),TEXT("HairDirection"),-1,1,1);
+        Field(TEXT("Strand Direction Z"),TEXT("HairDirection"),-1,1,2);
+        Swatch(TEXT("Highlight Color"),TEXT("HairColor"));
+        Field(TEXT("Highlight Strength"),TEXT("HairStrength"),0,2);
+        Field(TEXT("Highlight Width"),TEXT("HairWidth"),.01f,.5f);
+        Field(TEXT("Highlight Softness"),TEXT("HairSoftness"),.001f,.3f);
+        Field(TEXT("Highlight Position"),TEXT("HairPosition"),-1,1);
+        Field(TEXT("Highlight Breakup"),TEXT("HairBreakup"),0,.15f);
+        Swatch(TEXT("Secondary Color"),TEXT("HairSecondaryColor"));
+        Field(TEXT("Secondary Strength"),TEXT("HairSecondary"),0,1);
+        Field(TEXT("Secondary Offset"),TEXT("HairSecondaryOffset"),-.8f,.8f);
+        Help(TEXT("2   Flow Map (RG)\nSelect a linear texture in the Content Browser. Mid-gray uses the local axis. Flow affects both strand bands."));
+        auto HairMap=[this,&Box,&Button](bool Flow){
+            Box->AddSlot().AutoHeight()[SNew(STextBlock).AutoWrapText(true).Text_Lambda([this,Flow](){
+                UTexture* Tex=nullptr;
+                if(auto* MI=Current()) MI->GetTextureParameterValue(FMaterialParameterInfo(Flow?TEXT("HairFlow"):TEXT("HairMask")),Tex);
+                return T(Tex?Tex->GetName():FString(TEXT("None")));
+            })];
+            Button(Flow?TEXT("Use Selected Flow Map"):TEXT("Use Selected Highlight Mask"),[this,Flow](){HairTexture(Flow,false);});
+            Button(Flow?TEXT("Clear Flow Map"):TEXT("Clear Highlight Mask"),[this,Flow](){HairTexture(Flow,true);});
+        };
+        HairMap(true);
+        Button(TEXT("Create and Assign Wavy Flow Sample"),[this](){HairTexture(true,false,true);});
+        Field(TEXT("Flow Influence"),TEXT("HairFlowStrength"),0,1);
+        Help(TEXT("3   Ring Highlight\nTry Ring Strength 0.45. Set Highlight Strength to zero to isolate the ring. Set Ring Motion to zero to lock its height."));
+        Field(TEXT("Ring Strength"),TEXT("HairRing"),0,2);
+        Swatch(TEXT("Ring Color"),TEXT("HairRingColor"));
+        Field(TEXT("Ring Height"),TEXT("HairRingHeight"),-1,1);
+        Field(TEXT("Ring Width"),TEXT("HairRingWidth"),.01f,.4f);
+        Field(TEXT("Ring Softness"),TEXT("HairRingSoftness"),.001f,.25f);
+        Field(TEXT("Ring Motion"),TEXT("HairRingFollow"),0,1);
+        Help(TEXT("4   Highlight Mask (R)\nWhite reveals all three bands. Black hides them."));
+        HairMap(false);
         Section(1,TEXT("Skin Shading"),TEXT("artistic skin soft toon hard cel color override steps"));
         Help(TEXT("Body Skin only. Soft Toon keeps the original ramp. Artistic Skin separates lit and shadow colors. Steps 0 or 1 gives a continuous transition."));
         auto Modes=SNew(SHorizontalBox);
@@ -923,20 +1201,21 @@ public:
         Field(TEXT("B Half Height"),TEXT("SocketBH"),0,1,-1,true);
         Button(TEXT("Flip Horizontal Light"),[this](){if(IsBody()) Write(TEXT("SocketFlip"),-1,Read(TEXT("SocketFlip"),-1)>.5f?0.f:1.f);});
 
-        Section(2,TEXT("Face shading"),TEXT("face sdf"));
+        Section(2,TEXT("Face shading"),TEXT("face sdf softness boundary strength width scatter ramp"));
         Help(TEXT("For a shared Body Skin slot, calibrate in a neutral pose. White coverage marks the face. Dimensions are in eye distances. Set Face Weight to zero to disable."));
         Button(TEXT("Calibrate from eye bones"),[this](){BindFace();});
         Button(TEXT("Preview Face Coverage"),[this](){if(IsBody()) Preview(7);else Status=TEXT("Select Body Skin first.");});
         Button(TEXT("Preview Face SDF"),[this](){if(IsBody()) Preview(8);else Status=TEXT("Select Body Skin first.");});
         Button(TEXT("Final"),[this](){Preview(0);});
-        Field(TEXT("Face Softness"),TEXT("FaceSoftness"),.001f,.3f,-1,true);
+        Field(TEXT("Shadow softness"),TEXT("FaceSoftness"),.001f,.25f,-1,true);
+        Help(TEXT("Face SDF and body skin share the same ramp, scattering and shadow boundary. Adjust the body transition under Shadows & Boundary."));
         Field(TEXT("Projection Width"),TEXT("FaceWidth"),.5f,6,-1,true);
         Field(TEXT("Projection Height"),TEXT("FaceHeight"),.5f,6,-1,true);
         Field(TEXT("Horizontal Shift"),TEXT("FaceShiftX"),-2,2,-1,true);
         Field(TEXT("Vertical Shift"),TEXT("FaceShiftY"),-2,2,-1,true);
         Field(TEXT("Depth Shift"),TEXT("FaceDepth"),-2,2,-1,true);
-        Field(TEXT("Face Weight"),TEXT("FaceWeight"),0,1);
-        Field(TEXT("Face Offset"),TEXT("FaceOffset"),-1,1);
+        Field(TEXT("Shadow strength"),TEXT("FaceWeight"),0,1);
+        Field(TEXT("Shadow offset"),TEXT("FaceOffset"),-.5f,.5f);
         Field(TEXT("Vertical Influence"),TEXT("VerticalInfluence"),0,1);
         Section(3,TEXT("Lighting Controller"),TEXT("key directional sun fill"));
         Help(TEXT("Copy takes a snapshot. For live Body Skin lighting, use Character > Bangs Shadow > Follow Selected Directional Light. Use Material Light to restore XYZ control."));
@@ -985,6 +1264,43 @@ public:
                             UE_LOG(LogTemp,Display,TEXT("VRLC outline slot PASS %s"),*SlotText(Mesh.Get(),Slot));
                     }
                 }
+            }
+        }
+        if(FParse::Param(FCommandLine::Get(),TEXT("VRLNormalTest"))){
+            UseSelected();Pinned=true;
+            if(Current()){
+                for(TActorIterator<AActor> It(Mesh->GetWorld());It;++It)
+                    if(auto* Frame=It->FindComponentByClass<UVRLFaceFrame>()){
+                        LinkNormals(Frame);
+                        UE_LOG(LogTemp,Display,TEXT("VRLNormal %s"),*Status);
+                        break;
+                    }
+            }
+        }
+        if(FParse::Param(FCommandLine::Get(),TEXT("VRLSpecTest"))){
+            UseSelected();Pinned=true;
+            if(Current()){
+                Write(TEXT("HairEnabled"),-1,0);
+                for(int32 I=0;I<3;I++){
+                    SpecPreset(I);
+                    UE_LOG(LogTemp,Display,TEXT("VRLSpec preset %d %.2f %.2f %.2f"),I,Read(TEXT("SpecIntensity"),-1),Read(TEXT("SpecSize"),-1),Read(TEXT("SpecFeather"),-1));
+                }
+                AssignSurfaceTexture(TEXT("White"),TEXT("SpecMask"));
+            }
+        }
+        if(FParse::Param(FCommandLine::Get(),TEXT("VRLMatCapTest"))){
+            UseSelected();Pinned=true;
+            for(const TCHAR* Name:{TEXT("Pearl"),TEXT("Steel"),TEXT("Satin")}){
+                AssignSurfaceTexture(Name);
+                UE_LOG(LogTemp,Display,TEXT("VRLCap %s"),*Status);
+            }
+        }
+        if(FParse::Param(FCommandLine::Get(),TEXT("VRLHairTest"))){
+            UseSelected();Pinned=true;
+            if(Current()){
+                Write(TEXT("HairEnabled"),-1,1);
+                HairTexture(true,false,true);
+                UE_LOG(LogTemp,Display,TEXT("VRLHair %s"),*Status);
             }
         }
         if(FParse::Param(FCommandLine::Get(),TEXT("VRLBangsTest")))

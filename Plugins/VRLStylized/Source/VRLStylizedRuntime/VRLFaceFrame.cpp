@@ -114,6 +114,9 @@ bool UVRLFaceFrame::UpdateHair(const FVector& Origin,const FVector& Right,const 
 
 void UVRLFaceFrame::ClearFrame()
 {
+    for(auto& Item:SavedNormals)
+        if(auto* Part=Item.Key.Get()) Part->SetCustomPrimitiveDataFloatArray(0,Item.Value);
+    SavedNormals.Reset();
     StopHair();
     if(Bound.IsValid() && Original.Num()) Bound->SetCustomPrimitiveDataFloatArray(12,Original);
     Bound.Reset();
@@ -152,6 +155,29 @@ bool UVRLFaceFrame::Refresh()
 #endif
     Values[3]=L.X; Values[7]=L.Y; Values[11]=L.Z;
     M->SetCustomPrimitiveDataFloatArray(12,Values);
+    // The same eye frame drives every bound piece, regardless of its pivot.
+    for(auto It=SavedNormals.CreateIterator();It;++It){
+        auto* Part=It.Key().Get();
+        if(!Part || !NormalReceivers.ContainsByPredicate([Part](const auto& Ref){return Ref.Get()==Part;})){
+            if(Part) Part->SetCustomPrimitiveDataFloatArray(0,It.Value());
+            It.RemoveCurrent();
+        }
+    }
+    for(auto& Ref:NormalReceivers){
+        auto* Part=Ref.Get();
+        if(!IsValid(Part) || Part->GetWorld()!=GetWorld() || !Part->IsRegistered()) continue;
+        if(!SavedNormals.Contains(Part)){
+            const auto& Data=Part->GetCustomPrimitiveData().Data;
+            bool Busy=false;
+            for(int32 I=0;I<12;++I) if(Data.IsValidIndex(I) && Data[I]!=0) Busy=true;
+            if(Busy) continue;
+            SavedNormals.Add(Part).Init(0.f,12);
+        }
+        Put(0,(A+B)*.5-Part->Bounds.Origin);
+        Put(8,F);
+        Values[3]=Values[7]=Values[11]=0;
+        Part->SetCustomPrimitiveDataFloatArray(0,Values);
+    }
     return true;
 }
 void UVRLFaceFrame::OnRegister()
@@ -163,7 +189,7 @@ void UVRLFaceFrame::OnRegister()
         EditorTick=FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateWeakLambda(this,[this](float){
             const auto* Light=FollowLight.Get();
             const FVector Dir=Light ? -Light->GetActorForwardVector() : FVector::ZeroVector;
-            if(DynamicHair || Capture || !Dir.Equals(LastDirection,1.e-6)) Refresh();
+            if(DynamicHair || Capture || NormalReceivers.Num() || SavedNormals.Num() || !Dir.Equals(LastDirection,1.e-6)) Refresh();
             return true;
         }));
 #endif

@@ -17,6 +17,148 @@ def create(path, cls, factory):
     return asset
 
 
+def linear_texture(name):
+    path=folder+'/'+name
+    if not A.does_asset_exist(path):
+        task=ue.AssetImportTask()
+        task.filename=str(Path(__file__).resolve().parents[2]/'Resources'/(name+'.tga'))
+        task.destination_path=folder
+        task.automated=True
+        ue.AssetToolsHelpers.get_asset_tools().import_asset_tasks([task])
+        tex=ue.load_asset(path)
+        tex.set_editor_property('compression_settings',ue.TextureCompressionSettings.TC_VECTOR_DISPLACEMENTMAP)
+        tex.set_editor_property('srgb',False)
+        if name.startswith('T_MatCap'):
+            tex.set_editor_property('address_x',ue.TextureAddress.TA_CLAMP)
+            tex.set_editor_property('address_y',ue.TextureAddress.TA_CLAMP)
+        assert A.save_loaded_asset(tex,False)
+    return ue.load_asset(path)
+
+
+def extend_surface(mat,node):
+    values=dict(HairEnabled=0.,HairDirection=(0.,0.,1.),HairColor=(1.,.83,.72),
+        HairStrength=.55,HairWidth=.11,HairSoftness=.035,HairPosition=.08,HairBreakup=.018,
+        HairSecondary=.18,HairSecondaryOffset=-.28,HairSecondaryColor=(.74,.7,1.),
+        HairMask='T_HairWhite',HairFlow='T_HairNeutral',HairFlowStrength=0.,
+        HairRing=0.,HairRingColor=(1.,.85,.76),HairRingHeight=.4,HairRingWidth=.09,
+        HairRingSoftness=.035,HairRingFollow=.3,HairFollowSun=0.)
+    for sample in ('Pearl','Steel','Satin'):
+        linear_texture('T_MatCap'+sample)
+    values.update(MatCapEnabled=0.,MatCapMap='T_MatCapPearl',MatCapMask='T_HairWhite',
+                  MatCapBlend=0.,MatCapIntensity=.5,MatCapTint=(1.,1.,1.),MatCapRotation=0.)
+    values.update(StylizedSpecular=0.,SpecTint=(1.,1.,1.),SpecIntensity=.45,
+                  SpecSize=.22,SpecFeather=.25,SpecMask='T_HairWhite',SpecFollowSun=0.)
+    values.update(HairNormalSmooth=0.,HairCenterHeight=.22,HairCenterDepth=-.50,
+                  HairHeightRatio=1.12,HairDepthRatio=1.)
+    auto_toon=mat.get_name()=='M_VRLToon_Auto'
+    if auto_toon:
+        values.update(TextureSimplify=0.,ColorSteps=6.,RimStrength=0.,RimPower=3.,RimColor=(.65,.8,1.))
+    pins=list(node.get_editor_property('inputs'))
+    existing={str(pin.get_editor_property('input_name')) for pin in pins}
+    nodes={}
+    for i,(key,val) in enumerate(values.items()):
+        if key in existing:
+            continue
+        cls=ue.MaterialExpressionScalarParameter
+        if isinstance(val,str):
+            cls=ue.MaterialExpressionTextureObjectParameter
+        elif isinstance(val,tuple):
+            cls=ue.MaterialExpressionVectorParameter
+            if key!='HairDirection':
+                val=[((x+.055)/1.055)**2.4 for x in val]
+            val=ue.LinearColor(*val,1.)
+        n=M.create_material_expression(mat,cls,-1450,22500+250*i)
+        n.set_editor_property('parameter_name',key)
+        if isinstance(val,str):
+            n.set_editor_property('texture',linear_texture(val))
+            n.set_editor_property('sampler_type',ue.MaterialSamplerType.SAMPLERTYPE_LINEAR_COLOR)
+        else:
+            n.set_editor_property('default_value',val)
+        pin=ue.CustomInput()
+        pin.set_editor_property('input_name',key)
+        pins.append(pin)
+        nodes[key]=n
+    for key,index in [('HairOrigin',0),('HairAxisR',4),('HairAxisF',8),('HairOffsetWS',12)]:
+        if key in existing:
+            continue
+        y=31700+index*75
+        if key=='HairOffsetWS':
+            n=M.create_material_expression(mat,ue.MaterialExpressionSubtract,-1450,y)
+            for cls,channel,dy in [(ue.MaterialExpressionWorldPosition,'A',0),(ue.MaterialExpressionObjectPositionWS,'B',180)]:
+                pos=M.create_material_expression(mat,cls,-1950,y+dy)
+                assert M.connect_material_expressions(pos,'',n,channel)
+        else:
+            n=M.create_material_expression(mat,ue.MaterialExpressionVectorParameter,-1450,y)
+            n.set_editor_property('parameter_name',key)
+            n.set_editor_property('default_value',ue.LinearColor(0,0,0,0))
+            n.set_editor_property('use_custom_primitive_data',True)
+            n.set_editor_property('primitive_data_index',index)
+        pin=ue.CustomInput()
+        pin.set_editor_property('input_name',key)
+        pins.append(pin)
+        nodes[key]=n
+    if nodes:
+        node.set_editor_property('inputs',pins)
+        for key,n in nodes.items():
+            assert M.connect_material_expressions(n,'',node,key),key
+    hair=(Path(__file__).resolve().parents[2]/'Shaders/Hair.ush').read_text(encoding='utf-8-sig')
+    code=node.get_editor_property('code')
+    if '// VRL Hair begin' in code:
+        before,rest=code.split('// VRL Hair begin',1)
+        code=before+hair+rest.split('// VRL Hair end',1)[1].lstrip()
+    elif '// Socket centers' in code:
+        code=code.replace('// Socket centers',hair+'shaded+=hairLight;\n// Socket centers',1)
+    elif 'float3 shaded=' in code:
+        code=code.replace('return shaded;',hair+'return shaded+hairLight;',1)
+    else:
+        before,sep,last=code.rpartition('return ')
+        assert sep and 'Albedo' in last and 'lit' in last,last
+        code=before+hair+'return hairLight + '+last
+    if 'HairFollowSun' not in code:
+        start=code.index(';',code.index('float3 L ='))+1
+        code=code[:start]+'\nif(HairEnabled>.5 && HairFollowSun>.5) L=ResolvedView.AtmosphereLightDirection[0].xyz;'+code[start:]
+    cap=(Path(__file__).resolve().parents[2]/'Shaders/MatCap.ush').read_text(encoding='utf-8-sig')
+    if '// VRL MatCap begin' in code:
+        before,rest=code.split('// VRL MatCap begin',1)
+        code=before+cap+rest.split('// VRL MatCap end',1)[1].lstrip()
+    elif '// Bake plane' in code:
+        # Apply before the fringe projection, hair highlights and socket fill.
+        code=code.replace('// Bake plane','float3 capBase=shaded;\n'+cap+'shaded=capBase;\n// Bake plane',1)
+    else:
+        before,sep,last=code.rpartition('return hairLight + ')
+        assert sep and 'Albedo' in last,last
+        code=before+'float3 capBase='+last.strip()+'\n'+cap+'return capBase+hairLight;\n'
+    spec=(Path(__file__).resolve().parents[2]/'Shaders/Specular.ush').read_text(encoding='utf-8-sig')
+    if '// VRL Specular begin' in code:
+        before,rest=code.split('// VRL Specular begin',1)
+        code=before+rest.split('// VRL Specular end',1)[1].lstrip()
+    marker='// VRL MatCap end'
+    assert code.count(marker)==1
+    code=code.replace(marker,marker+'\n// VRL Specular begin\n'+spec+'// VRL Specular end')
+    normals=(Path(__file__).resolve().parents[2]/'Shaders/HairNormals.ush').read_text(encoding='utf-8-sig')
+    if '// VRL Shared normals end' in code:
+        code=code.split('// VRL Shared normals end',1)[1].lstrip()
+    if auto_toon:
+        # Match Unity's display-space quantization before lighting, and rim before MatCap.
+        if '// Toon surface begin' in code:
+            code=code.split('// Toon surface begin',1)[0]+code.split('// Toon surface end',1)[1].lstrip()
+        start=code.index('float3 capBase=')
+        surface='''// Toon surface begin
+if(TextureSimplify>0){
+    float levels=max(2,round(ColorSteps))-1;
+    float3 displayColor=pow(saturate(Albedo.rgb),1.0/2.2);
+    Albedo.rgb=lerp(Albedo.rgb,pow(round(displayColor*levels)/levels,2.2),TextureSimplify);
+}
+// Toon surface end
+'''
+        code=code[:start]+surface+code[start:]
+        if '// Unity rim' not in code:
+            code=code.replace('// VRL MatCap begin','''// Unity rim
+capBase+=RimColor.rgb*RimStrength*pow(1-saturate(dot(normalize(NormalWS),Parameters.CameraVector)),max(.001,RimPower));
+// VRL MatCap begin''',1)
+    node.set_editor_property('code',normals+code)
+
+
 def extend_live(mat,custom):
     pins=list(custom.get_editor_property('inputs'))
     if any(str(pin.get_editor_property('input_name'))=='FringeLive' for pin in pins):
@@ -265,6 +407,7 @@ def build(convert=False, body=False):
         for prop in (ue.MaterialProperty.MP_OPACITY, ue.MaterialProperty.MP_OPACITY_MASK):
             if not M.connect_material_property(opacity, "", prop):
                 raise RuntimeError("Cannot wire opacity")
+    extend_surface(mat,custom)
     M.recompile_material(mat)
     mi = create(instance, ue.MaterialInstanceConstant, ue.MaterialInstanceConstantFactoryNew())
     M.set_material_instance_parent(mi, mat)

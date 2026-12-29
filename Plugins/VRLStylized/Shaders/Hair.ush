@@ -1,0 +1,48 @@
+// VRL Hair begin
+float3 hairLight=0;
+[branch] if(HairEnabled>.5){
+    float3 hairView=Parameters.CameraVector;
+    float3 hairWorld=Parameters.WorldPosition_CamRelative;
+    float3 hairN=normalize(NormalWS);
+    float3 axis = TransformLocalVectorToWorld(Parameters,HairDirection.xyz);
+    axis = dot(axis,axis)>1.e-10 ? normalize(axis) : float3(0,0,1);
+    float3 strand = axis - hairN * dot(hairN,axis);
+    if (HairFlowStrength > 0)
+    {
+        // Invert the UV Jacobian to follow painted UV vectors on mirrored islands too.
+        float2 flow = Texture2DSample(HairFlow,HairFlowSampler,UV).rg * 2 - 1;
+        float2 dx = ddx(UV), dy = ddy(UV);
+        float det = dx.x * dy.y - dx.y * dy.x;
+        float2 screenDir = float2(dy.y*flow.x - dy.x*flow.y, dx.x*flow.y - dx.y*flow.x);
+        screenDir *= sign(det) / max(length(screenDir), 1e-12);
+        float3 mapped = ddx(hairWorld) * screenDir.x + ddy(hairWorld) * screenDir.y;
+        mapped -= hairN * dot(hairN,mapped);
+        float valid = step(1e-5 * length(dx) * length(dy) + 1e-16, abs(det));
+        float weight = valid * smoothstep(0.02,0.15,length(flow)) * HairFlowStrength;
+        strand = lerp(strand, mapped / max(length(mapped),1e-10), weight);
+    }
+    float poleFade = smoothstep(0.001,0.05,dot(strand,strand));
+    float3 halfway = (hairView+L)/max(length(hairView+L),1.e-7);
+    float phase = UV.x * 370 + UV.y * 13;
+    float variation = sin(phase) * 0.65 + sin(phase * 2.31) * 0.35;
+    float hairDistance = dot(strand/max(length(strand),1.e-7),halfway) - HairPosition + HairBreakup * variation;
+    float hairFeather = max(HairSoftness, min(0.2, 0.5 * fwidth(hairDistance)));
+    float firstBand = 1 - smoothstep(HairWidth-hairFeather,HairWidth+hairFeather,abs(hairDistance));
+    float secondaryWidth = HairWidth * 0.55;
+    float secondBand = 1 - smoothstep(secondaryWidth-hairFeather,secondaryWidth+hairFeather,abs(hairDistance-HairSecondaryOffset));
+    float mask = Texture2DSample(HairMask,HairMaskSampler,UV).r;
+    float visibility = mask * smoothstep(0,0.45,dot(hairN,L)) *
+                       saturate(dot(hairN,hairView)*4);
+    float3 highlights = (firstBand * HairColor.rgb + secondBand * HairSecondaryColor.rgb * HairSecondary) *
+                        HairStrength * poleFade;
+    if (HairRing > 0)
+    {
+        // A latitude band on the normal sphere stays continuous across UV seams.
+        float latitude = dot(hairN,axis) - HairRingHeight - HairRingFollow * dot(halfway,axis) * 0.5;
+        float ringFeather = max(HairRingSoftness, min(0.15,0.5*fwidth(latitude)));
+        float ringBand = 1 - smoothstep(HairRingWidth-ringFeather,HairRingWidth+ringFeather,abs(latitude));
+        highlights += HairRingColor.rgb * (ringBand * HairRing);
+    }
+    hairLight=highlights*visibility;
+}
+// VRL Hair end
