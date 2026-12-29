@@ -1,0 +1,19 @@
+// UE Custom expression body. Face SDF uses UV0, with white on the lit side.
+float3 L = LightWS / max(length(LightWS), 1e-5);
+float w = max(Softness, 0.0001);
+float d = dot(normalize(NormalWS), L) - Threshold;
+float body = smoothstep(-w, w, d);
+float3 F = normalize(HeadForward);
+float3 R = normalize(HeadRight);
+float side = dot(R,L);
+float vertical = dot(cross(F,R),L) * VerticalInfluence;
+float lateral = length(float2(side,vertical));
+float front = dot(F,L);
+float len = length(float2(lateral,front));
+float2 uv = float2(side < 0 ? 1-UV.x : UV.x, UV.y);
+float sdf = Texture2DSampleLevel(FaceMap, FaceMapSampler, uv, 0).r;
+float field = dot(float2(abs(side),vertical),float2(sdf,1-uv.y)-0.5) / max(lateral,1e-5);
+float face = smoothstep(-w,w,field + 0.8*front/max(len,0.001) + FaceOffset);
+face = lerp(1,face,smoothstep(0.01,0.1,len));
+float lit = lerp(body,face,saturate(FaceWeight));
+return Albedo * lerp(ShadowTint,1.0,lit);

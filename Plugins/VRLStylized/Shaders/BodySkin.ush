@@ -1,0 +1,139 @@
+// Unity Toon 7 shared-skin branch. Inputs are linear except ramp keys.
+float3 trackedSun=float3(SunX,SunY,SunZ);
+if(dot(trackedSun,trackedSun)>.5){
+    L=normalize(trackedSun);
+    body=smoothstep(-w,w,dot(normalize(NormalWS),L)-Threshold);
+}
+float3 baseRGB = BaseTint.rgb * Albedo.rgb;
+float3 normal = normalize(NormalWS);
+// Blend toward a smooth ellipsoid around this component's bounds.
+float3 radial = OffsetWS * float3(1,1,.22);
+float3 smoothDir = radial / max(length(radial),.001);
+normal = normalize(lerp(normal,smoothDir, min(.95,NormalSmooth)*saturate(dot(normal,smoothDir))));
+float ndl = dot(normal,L);
+float dist = 0.5*(ndl-Threshold);
+float slope = length(float2(ddx(dist),ddy(dist)));
+float feather = max(max(Softness,0.0001),0.75*slope);
+float lightBand = smoothstep(-feather,feather,dist);
+float softBand = lightBand;
+if (SkinMode > .5 && SkinMode < 1.5)
+    lightBand = smoothstep(-max(.0001,slope*.75),max(.0001,slope*.75),dist);
+if (SkinMode >= 1.5 && ShadowSteps > 1.5) {
+    float levels = max(1,round(ShadowSteps)-1);
+    float q=lightBand*levels;
+    float aa=clamp(fwidth(q)*.5,.001,.49);
+    lightBand=(floor(q)+smoothstep(.5-aa,.5+aa,frac(q)))/levels;
+}
+// Project the Unity distance field in a moving head frame. Zero frame = no face.
+float span=length(FaceAxisR.rgb);
+float3 rightDir=FaceAxisR.rgb/max(span,.001);
+float3 frontDir=FaceAxisF.rgb/max(length(FaceAxisF.rgb),.001);
+float3 upDir=cross(frontDir,rightDir);
+float3 localDelta=(OffsetWS-FaceOrigin.rgb)/max(span,.001);
+float2 projectedUV=float2(dot(localDelta,rightDir)-FaceShiftX,dot(localDelta,upDir)-FaceShiftY)/max(float2(FaceWidth,FaceHeight),.01);
+float faceRegion=step(.001,span)*(1-smoothstep(.43,.5,max(abs(projectedUV.x),abs(projectedUV.y))))*
+    smoothstep(-.28,-.12,(dot(localDelta,frontDir)-FaceDepth)/max(.01,FaceWidth));
+float faceMix=faceRegion*saturate(FaceWeight);
+float lr=dot(L,rightDir);
+float vLight=dot(L,upDir)*VerticalInfluence;
+float fLight=dot(L,frontDir);
+float2 axes=float2(abs(lr),vLight);
+float2 faceUV=saturate(.5+projectedUV*float2(lr<0?-1:1,-1));
+float mapValue=Texture2DSampleLevel(ProjectedSDF,ProjectedSDFSampler,faceUV,0).r;
+float signedFace=dot(axes,float2(mapValue,1-faceUV.y)-.5)/max(length(axes),.00001)
+    +.8*fLight/max(.001,length(float3(axes,fLight)))+FaceOffset;
+float faceSpan=length(float2(ddx(signedFace),ddy(signedFace)));
+float faceFeather=max(FaceSoftness,.75*faceSpan+.0001);
+float sdfBand=smoothstep(-faceFeather,faceFeather,signedFace);
+sdfBand=lerp(1,sdfBand,smoothstep(.01,.1,length(float3(axes,fLight))));
+lightBand=lerp(lightBand,sdfBand,faceMix);
+dist=lerp(dist,signedFace,faceMix);
+slope=lerp(slope,faceSpan,faceMix);
+float t = lightBand*2-1;
+float u = RampPivot + t*(t<0 ? max(0,RampPivot-RampStart) : 1-RampPivot);
+// Recreate the source gradient in sRGB, then decode for linear shading.
+float k1=30917.0/65535.0, k2=36700.0/65535.0;
+float3 ramp=lerp(float3(.36,.31,.56),float3(.58,.45,.63),saturate(u/k1));
+ramp=lerp(ramp,float3(1,.88,.72),saturate((u-k1)/(k2-k1)));
+ramp=lerp(ramp,1,saturate((u-k2)/(1-k2)));
+ramp=pow((ramp+.055)/1.055,2.4);
+float3 palette=lerp(lerp(ShadowTint.rgb,1,lightBand),ramp,RampStrength);
+float wrap=1-smoothstep(0,max(SkinWidth,.001),abs(dist)*2);
+float edge=1-saturate(dot(normal,normalize(ViewWS)));
+float trans=(1-faceMix)*ThinMap.r*Transmission*saturate(-ndl)*edge*edge;
+float3 skinRGB=baseRGB*(KeyStrength*(palette+Warmth.rgb*(Scatter*wrap+trans))+Fill);
+if (SkinMode>.5) {
+    float3 darkRGB=lerp(baseRGB*palette,ArtShadow.rgb,ShadowOverride);
+    float3 lightRGB=baseRGB*ArtLight.rgb;
+    skinRGB=KeyStrength*(lerp(darkRGB,lightRGB,lightBand)+baseRGB*Warmth.rgb*(Scatter*wrap+trans))+baseRGB*Fill;
+}
+float radius=max(.5,LineWidth*.5);
+float softnessPx=.5+radius*LineFeather;
+float px=abs(dist)/max(slope,.00001);
+float lineMask=step(.00001,slope)*(1-smoothstep(radius-softnessPx,radius+softnessPx,px));
+skinRGB=lerp(skinRGB,LineColor.rgb,lineMask*LineOpacity*saturate(LineWidth));
+int dbg=(int)round(DebugView)-9300;
+if(dbg==1) return baseRGB;
+if(dbg==2) return normal*.5+.5;
+if(dbg==3) return lightBand.xxx;
+if(dbg==4) return ramp;
+if(dbg==5) return (lineMask*saturate(LineWidth)).xxx;
+if(dbg==7) return faceRegion.xxx;
+if(dbg==8) return (faceRegion*sdfBand).xxx;
+if(dbg==6) return SkinMask.rrr;
+float3 shaded=lerp(baseRGB*lerp(ShadowTint.rgb,1,body),skinRGB,max(faceMix,saturate(SkinMask.r*SkinAmount)));
+// Bake plane in eye spans, independent of artistic SDF shifts.
+float fringeMask=0;
+if(FringeEnabled>.5 && span>.001){
+    float2 planeSize=float2(3,3.4);
+    float2 plane=float2(dot(localDelta,rightDir),dot(localDelta,upDir))/planeSize;
+    float2 ray=float2(lr,dot(L,upDir));
+    float2 uvB=plane+.5+ray*FringeDistance*planeSize.x/planeSize+float2(0,FringeDrop);
+    float bounds=1-smoothstep(.47,.5,max(abs(uvB.x-.5),abs(uvB.y-.5)));
+    float forehead=smoothstep(-.18,-.04,plane.y)*(1-smoothstep(.35,.46,abs(plane.x)));
+    float coverage;
+    [branch] if(length(FaceAxisF.rgb)>1.5){
+        // Orthographic capture faces the head. Screen X is reversed and alpha is transmittance.
+        float2 liveUV=.5-(uvB-.5)*planeSize/3.4;
+        coverage=1-Texture2DSampleLevel(FringeLive,FringeLiveSampler,saturate(liveUV),FringeSoftness).a;
+    }else{
+        coverage=Texture2DSampleLevel(FringeMap,FringeMapSampler,saturate(float2(uvB.x,1-uvB.y)),FringeSoftness).r;
+    }
+    fringeMask=coverage*bounds*forehead*faceRegion*smoothstep(-.35,.1,fLight);
+}
+if(dbg==12) return fringeMask.xxx;
+float fringeAmount=saturate(fringeMask*FringeStrength)*(1-saturate(FringeProtection)*faceMix*(1-sdfBand));
+shaded*=lerp(float3(1,1,1),FringeTint.rgb,fringeAmount);
+// Socket centers use UE UV0. The local Y axis points up as in the Unity controls.
+if(SocketFill<=0 && (dbg<9 || dbg>11)) return shaded;
+float2 eyeUV=frac(UV.xy);
+float2 sizeA=float2(SocketAW,SocketAH),sizeB=float2(SocketBW,SocketBH);
+float2 aXY=(eyeUV-float2(SocketAU,SocketAV))/max(sizeA,.00001);
+float2 bXY=(eyeUV-float2(SocketBU,SocketBV))/max(sizeB,.00001);
+bool inA=all(sizeA>0) && all(abs(aXY)<1) && abs(aXY.x)+abs(aXY.y)<1.54;
+bool inB=all(sizeB>0) && all(abs(bXY)<1) && abs(bXY.x)+abs(bXY.y)<1.54;
+float maskEye=(inA||inB)?1:0;
+float2 eyeP=(inA?aXY:bXY)*float2(1,-1);
+float2 incoming=float2(dot(L,span>.001?rightDir:R)*(inA?-1:1),dot(L,span>.001?upDir:cross(F,R)));
+incoming.x*=SocketFlip>.5?-1:1;
+// Rotate about the current height. A and B have opposite outward U axes.
+float rotFollow=SocketRotationFollow<0?SocketLidFollow:SocketRotationFollow;
+float heightFollow=SocketHeightFollow<0?SocketLidFollow:SocketHeightFollow;
+float angleRad=radians(clamp(SocketAngle,-90,90))*(inA && SocketMirror<.5?-1:1);
+float sineA,cosineA;
+sincos(angleRad,sineA,cosineA);
+float relY=eyeP.y*.5+.5-SocketLineHeight+.29*heightFollow*incoming.y;
+float lidY=SocketLineHeight+relY*cosineA-eyeP.x*(.5*sineA+.32*rotFollow*incoming.x*cosineA);
+float lidFeather=max(.00001,SocketLineSoftness*.5);
+float lid=SocketLineSoftness>0?smoothstep(SocketLineHeight-lidFeather,SocketLineHeight+lidFeather,lidY):step(SocketLineHeight,lidY);
+float2 pupilCenter=float2(SocketCastX,SocketCastY)-incoming*(.55*SocketCastFollow);
+float pupilDistance=length(eyeP-pupilCenter);
+float blur=max(.00001,SocketCastRadius*SocketShadowSoftness);
+float pupil=SocketShadowSoftness>0?1-smoothstep(SocketCastRadius-blur,SocketCastRadius+blur,pupilDistance):step(pupilDistance,SocketCastRadius);
+pupil=SocketCastRadius>0?pupil:0;
+if(dbg==9) return maskEye.xxx;
+if(dbg==10) return (maskEye*lid).xxx;
+if(dbg==11) return (maskEye*pupil).xxx;
+float3 eyeRGB=lerp(SocketColor.rgb,SocketShadowColor.rgb,saturate(max(lid,pupil)*SocketShadowStrength));
+return lerp(shaded,eyeRGB,maskEye*saturate(SocketFill));
+

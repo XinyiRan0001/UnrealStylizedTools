@@ -1,0 +1,10 @@
+Binaries/
+Intermediate/
+Saved/
+DerivedDataCache/
+.vs/
+__pycache__/
+*.dxil
+
+# Local Android File Server settings contain a device security token.
+/Config/DefaultEngine.ini
