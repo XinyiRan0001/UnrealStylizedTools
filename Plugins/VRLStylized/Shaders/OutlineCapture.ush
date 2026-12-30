@@ -1,0 +1,19 @@
+// Private main-camera capture only. Pack oct normals relative to B so exposure cancels.
+if(View.PostVolumeUserFlags==0x56524C){
+    bool isSocket=false; float protection=0;
+    // Socket exclusion
+    float3 nn=normalize(NormalWS);
+    float2 oct=nn.xy/max(dot(abs(nn),float3(1,1,1)),1.e-6);
+    if(nn.z<0) oct=(1-abs(oct.yx))*float2(oct.x<0?-1:1,oct.y<0?-1:1);
+    // Scale all channels equally so oct decoding still divides out the coverage.
+    float through=abs(BrowRole-1)<.25 ? saturate(Texture2DSampleLevel(BrowMask,BrowMaskSampler,UV,0).r*BrowOpacity) : 0;
+    float receive=saturate(ContactReceive);
+    float2 enc=.5+.5*oct;
+    // B=0 keeps sockets out of the outline. R stores receive and a 5-bit normal X.
+    if(isSocket) return float3(1+round(receive*31)/32+round(enc.x*31)/1024,enc.y,0)*View.OneOverPreExposure;
+    // B encodes receive below 1 and brow opacity above 1. Scale RG together.
+    float scale=.5+.5*receive;
+    if(protection>0) scale=(1+round(protection*15)+.5*receive)/64;
+    else if(through>0) scale=receive==1 ? 1+through : 3+round(receive*31)+through*.5;
+    return float3(enc,1)*(scale*View.OneOverPreExposure);
+}

@@ -1,0 +1,43 @@
+// VRL Toon coverage is stored in the normal capture. R-only pixels are protected sockets.
+float2 uv=GetViewportUV(Parameters);
+float2 stepUV=View.ViewSizeAndInvSize.zw;
+float4 center=Texture2DSampleLevel(OutlineBuffer,OutlineBufferSampler,uv,0);
+float z=DepthInput.r;
+if((center.b<=0 && center.r<=0) || abs(center.a-z)>max(.01,.002*z)) return Scene.rgb;
+float2 lightXY=RimDirection.xy;
+float directional=1;
+if(RimDirection.z<.5){
+    float2 projected=float2(dot(RimLightWS.rgb,ResolvedView.ViewRight.xyz),dot(RimLightWS.rgb,ResolvedView.ViewUp.xyz));
+    float magnitude=length(projected);
+    lightXY=projected/max(.0001,magnitude);
+    directional=smoothstep(.02,.4,magnitude);
+}
+if(RimDirection.z>1.5) directional=0;
+lightXY.y=-lightXY.y;
+float gap=max(.0001,z*DepthThreshold);
+float2 outward=0;
+float strength=0;
+[unroll]for(int k=0;k<8;k++){
+    float2 dir=float2(cos(k*.785398163),sin(k*.785398163));
+    float hit=0;
+    [loop]for(int j=0;j<4;j++){
+        float t=j/3.;
+        float2 offset=round(dir*lerp(1.,RimSettings.x,t));
+        float2 tap=uv+offset*stepUV;
+        if(any(tap<0)||any(tap>=1))break;
+        float depth=SceneTextureFetch(PPI_SceneDepth,offset).r;
+        float dz=depth-z;
+        if(dz < -gap)break;
+        float4 neighbor=Texture2DSampleLevel(OutlineBuffer,OutlineBufferSampler,tap,0);
+        bool outside=(neighbor.b<=0 && neighbor.r<=0) || abs(neighbor.a-depth)>max(.01,.002*depth);
+        float edge=outside?1:(SilhouetteOnly>.5?0:smoothstep(gap,2*gap,dz));
+        hit=max(hit,edge*(1-RimSettings.z*smoothstep(0,1,t)));
+        if(hit>=.999)break;
+    }
+    strength=max(strength,hit);
+    outward+=dir*hit;
+}
+float alignment=dot(outward,lightXY)/max(.0001,length(outward));
+float amount=RimSettings.y*strength*lerp(1,smoothstep(-.15,.95,alignment),directional);
+return Scene.rgb*(1-saturate(amount*.65))+RimColor.rgb*amount*View.PreExposure;
+#undef VRL_STAGE

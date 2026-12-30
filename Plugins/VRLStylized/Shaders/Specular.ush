@@ -8,6 +8,6 @@
     float specAA=max(SpecSize*SpecFeather,max(.0001,.5*fwidth(specD)));
     float specSpot=1-smoothstep(SpecSize-specAA,SpecSize+specAA,specD);
     float specVisibility=smoothstep(0,.12,dot(specN,specL));
-    float specCoverage=Texture2DSample(SpecMask,SpecMaskSampler,UV).r;
-    capBase+=SpecTint.rgb*(specSpot*specCoverage*specVisibility*SpecIntensity);
+    float specCoverage=Texture2DSample(SpecMask,View.MaterialTextureBilinearWrapedSampler,UV).r;
+    capBase+=SpecTint.rgb*(specSpot*specCoverage*specVisibility*SpecIntensity*(1-clothCoverage));
 }

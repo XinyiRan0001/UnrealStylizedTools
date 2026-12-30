@@ -1,0 +1,82 @@
+// VRL_STAGE: 0 horizontal, 1 vertical, 2 composite. User textures store encoded normals.
+float2 uv=GetViewportUV(Parameters);
+float2 pixel=View.ViewSizeAndInvSize.zw;
+float z=SceneTextureFetch(PPI_SceneDepth,float2(0,0)).r;
+#if VRL_STAGE==0
+#define VRL_SAMPLE(D) Texture2DSampleLevel(OutlineBuffer,OutlineBufferSampler,uv+(D)*pixel,0)
+#else
+#define VRL_SAMPLE(D) SceneTextureFetch(PPI_UserSceneTexture0,D)
+#endif
+float4 center=VRL_SAMPLE(float2(0,0));
+#if VRL_STAGE==0
+if(center.b<=0 || abs(center.a-z)>max(.01,z*.002))return 0;
+#else
+if(dot(center.rgb,center.rgb)<.001){
+#if VRL_STAGE==2
+    return Scene.rgb;
+#else
+    return 0;
+#endif
+}
+#endif
+struct FVRLDecode{
+    float3 Decode(float3 v){
+#if VRL_STAGE==0
+        float2 xy=v.rg/max(v.b,1.e-8)*2-1;
+        float3 n=float3(xy,1-abs(xy.x)-abs(xy.y));
+        n.xy-=clamp(-n.z,0,1)*float2(xy.x<0?-1:1,xy.y<0?-1:1);
+        return normalize(n);
+#else
+        return normalize(v*2-1);
+#endif
+    }
+};
+FVRLDecode decoder;
+float3 n=decoder.Decode(center.rgb);
+#if VRL_STAGE<2
+if(FilterSettings.x<=0) return n*.5+.5;
+float3 sum=n;
+float limit=max(.00001,z*DepthLimit);
+[unroll]for(int side=-1;side<=1;side+=2){
+    [loop]for(int k=1;k<=6;k++){
+        if(k>FilterSettings.y)break;
+        float2 delta=float2(1-VRL_STAGE,VRL_STAGE)*(side*k);
+        float2 tap=uv+delta*pixel;
+        if(any(tap<0)||any(tap>=1))break;
+        float4 value=VRL_SAMPLE(delta);
+        float depth=SceneTextureFetch(PPI_SceneDepth,delta).r;
+#if VRL_STAGE==0
+        if(value.b<=0 || abs(value.a-depth)>max(.01,depth*.002))break;
+#else
+        if(dot(value.rgb,value.rgb)<.001)break;
+#endif
+        float3 other=decoder.Decode(value.rgb);
+        float gap=abs(depth-z);
+        if(dot(n,other)<FilterSettings.z || gap>=limit)break;
+        float t=k/FilterSettings.y;
+        sum+=other*exp2(-1.5*t*t)*(1-smoothstep(.5,1,gap/limit));
+    }
+}
+return .5+.5*normalize(lerp(n,normalize(sum),FilterSettings.x));
+#else
+float2 response=0;
+[unroll]for(int axis=0;axis<2;axis++){
+    float dz=0;
+    [unroll]for(int side=-1;side<=1;side+=2){
+        float2 delta=float2(1-axis,axis)*EdgeSettings.z*side;
+        float3 value=VRL_SAMPLE(delta).rgb;
+        if(dot(value,value)>.001){
+            dz+=SceneTextureFetch(PPI_SceneDepth,delta).r-z;
+            response.y=max(response.y,1-dot(n,decoder.Decode(value)));
+        }
+    }
+    response.x=max(response.x,dz/max(z,.001));
+}
+float2 threshold=float2(.12,.8)*exp2(-6*EdgeSettings.xy);
+float2 edges=smoothstep(threshold,threshold*1.6,response)*step(.0001,EdgeSettings.xy);
+float combined=max(edges.x,edges.y);
+float debug=DebugMode<1.5?edges.x:(DebugMode<2.5?edges.y:combined);
+return DebugMode>.5?debug.xxx*View.PreExposure:lerp(Scene.rgb,InnerInk.rgb*View.PreExposure,combined*Opacity);
+#endif
+#undef VRL_SAMPLE
+#undef VRL_STAGE

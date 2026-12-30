@@ -1,0 +1,10 @@
+// World-scoped editor preview. Private captures have already returned.
+int vrlView=(int)round(VRLDebugSettings.x);
+float3 debugSpec=0, debugRim=0;
+if(vrlView==1) return /*Tint*/Albedo.rgb;
+if(vrlView==7){
+    float2 cell=floor(UV*clamp(round(VRLDebugSettings.y),2.,128.));
+    float checker=frac((cell.x+cell.y)*.5)*2;
+    return lerp(float3(.03,.05,.09),float3(.8,.87,1),checker);
+}
+if(vrlView==8) return vrlGlow;

@@ -6,7 +6,7 @@ public class VRLStylizedEditor : ModuleRules
         PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
         PrivateDependencyModuleNames.AddRange(new[] {
             "VRLStylizedRuntime","Core","CoreUObject","Engine","Slate","SlateCore","UnrealEd",
-            "ToolMenus","LevelEditor","AssetTools","AssetRegistry","ContentBrowser","InputCore","AppFramework"
+            "PropertyEditor","ToolMenus","LevelEditor","AssetTools","AssetRegistry","ContentBrowser","InputCore","AppFramework"
         });
     }
 }

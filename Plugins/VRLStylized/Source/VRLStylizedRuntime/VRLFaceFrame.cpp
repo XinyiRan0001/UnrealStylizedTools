@@ -1,4 +1,6 @@
 #include "VRLFaceFrame.h"
+#include "Components/StaticMeshComponent.h"
+#include "Engine/SkeletalMesh.h"
 #include "Components/SceneCaptureComponent2D.h"
 #include "Engine/TextureRenderTarget2D.h"
 #include "Materials/MaterialInstanceDynamic.h"
@@ -33,7 +35,15 @@ bool UVRLFaceFrame::Detect()
     Resolve(NeckBone,{TEXT("neck"),TEXT("neck01")});
     Resolve(LeftEye,{TEXT("eyel"),TEXT("lefteye"),TEXT("leye")});
     Resolve(RightEye,{TEXT("eyer"),TEXT("righteye"),TEXT("reye")});
+    if(!Target->DoesSocketExist(HeadBone) || !Target->DoesSocketExist(LeftEye) || !Target->DoesSocketExist(RightEye))return false;
+    bUseAnchors=false;
     return Refresh();
+}
+void UVRLFaceFrame::SetAnchors(FVector A,FVector B,FVector Up){
+    if(!Target || !Target->DoesSocketExist(HeadBone))return;
+    auto H=Target->GetSocketTransform(HeadBone);
+    LocalA=H.InverseTransformPosition(A);LocalB=H.InverseTransformPosition(B);
+    LocalUp=H.InverseTransformVectorNoScale(Up).GetSafeNormal();bUseAnchors=true;
 }
 void UVRLFaceFrame::StopHair()
 {
@@ -43,24 +53,83 @@ void UVRLFaceFrame::StopHair()
         Bound->SetMaterial(LiveSlot,ParentMI);
     LiveMI=nullptr;
     ParentMI=nullptr;
-    LastSource.Reset();
+    for(auto Copy:HairCopies)if(IsValid(Copy))Copy->DestroyComponent();
+    HairCopies.Reset();
+    ActiveParts.Reset();
+    ActiveMeshes.Reset();
     LiveSlot=INDEX_NONE;
     CaptureFrame=MAX_uint64;
 }
 
+bool UVRLFaceFrame::HasHairSource() const
+{
+    if(HairParts.IsEmpty())return HairSource.IsValid();
+    for(const auto& Part:HairParts)if(Part.Mesh.IsValid() && Part.Slots.Num())return true;
+    return false;
+}
+
+UMeshComponent* UVRLFaceFrame::MakeHairCopy(UMeshComponent* Source,const TArray<int32>& Slots)
+{
+    if(!CasterMaterial)return nullptr;
+    UMeshComponent* Copy=nullptr;
+    if(auto* S=Cast<USkeletalMeshComponent>(Source)){
+        auto* Sk=NewObject<USkeletalMeshComponent>(GetTransientPackage(),NAME_None,RF_Transient);
+        Sk->SetSkeletalMesh(S->GetSkeletalMeshAsset());
+        Sk->bDisableClothSimulation=true;
+        Sk->SetLeaderPoseComponent(S);
+        Copy=Sk;
+    }else if(auto* Static=Cast<UStaticMeshComponent>(Source)){
+        auto* Sm=NewObject<UStaticMeshComponent>(GetTransientPackage(),NAME_None,RF_Transient);
+        Sm->SetStaticMesh(Static->GetStaticMesh());
+        Copy=Sm;
+    }
+    if(!Copy)return nullptr;
+    Copy->SetGenerateOverlapEvents(false);
+    Copy->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+    Copy->SetCanEverAffectNavigation(false);
+    Copy->SetCastShadow(false);
+    Copy->SetVisibleInSceneCaptureOnly(true);
+    Copy->SetOverlayMaterial(nullptr,true,0);
+    Copy->SetWorldTransform(Source->GetComponentTransform());
+    auto* Hidden=UMaterialInstanceDynamic::Create(CasterMaterial,Copy);
+    Hidden->SetScalarParameterValue(TEXT("Caster"),0.f);
+    for(int32 I=0;I<Copy->GetNumMaterials();++I)
+        Copy->SetMaterial(I,Slots.Contains(I)?CasterMaterial.Get():static_cast<UMaterialInterface*>(Hidden));
+    Copy->RegisterComponentWithWorld(GetWorld());
+    return Copy;
+}
+
 bool UVRLFaceFrame::UpdateHair(const FVector& Origin,const FVector& Right,const FVector& Forward)
 {
-    auto* Source=HairSource.Get();
     auto* M=Bound.Get();
     auto* World=GetWorld();
-    if(!DynamicHair || !World || World->GetNetMode()==NM_DedicatedServer || !IsValid(Source) ||
-        Source==M || !Source->IsRegistered() || !Source->IsVisible() || Source->GetWorld()!=World ||
+    if(!DynamicHair || !World || World->GetNetMode()==NM_DedicatedServer ||
         !EditorMask || HairSlot<0 || HairSlot>=M->GetNumMaterials()){
         if(Capture) StopHair();
         return false;
     }
-    if(Capture && (LastSource.Get()!=Source || LiveSlot!=HairSlot || !Capture->IsRegistered() ||
+    TArray<FVRLHairPart> Visible;
+    auto Add=[&](const FVRLHairPart& Part){
+        auto* S=Part.Mesh.Get();
+        if(!IsValid(S) || !S->IsRegistered() || !S->IsVisible() || S->GetWorld()!=World ||
+           (World->IsGameWorld() && S->bHiddenInGame))return;
+        auto Valid=Part;
+        Valid.Slots.RemoveAll([&](int32 I){return I<0 || I>=S->GetNumMaterials() || (S==M && I==HairSlot);});
+        if(!Valid.Slots.IsEmpty())Visible.Add(MoveTemp(Valid));
+    };
+    if(HairParts.IsEmpty()){
+        if(auto* S=HairSource.Get();S && S!=M){
+            FVRLHairPart Legacy;Legacy.Mesh=S;
+            for(int32 I=0;I<S->GetNumMaterials();++I)Legacy.Slots.Add(I);
+            Add(Legacy);
+        }
+    }else for(const auto& P:HairParts)Add(P);
+    if(Visible.IsEmpty()){if(Capture)StopHair();return false;}
+    if(Capture && (ActiveParts!=Visible || LiveSlot!=HairSlot || !Capture->IsRegistered() ||
         (LiveMI && M->GetMaterial(LiveSlot)!=LiveMI))) StopHair();
+    if(Capture)for(int32 I=0;I<Visible.Num();++I)
+        if(ActiveMeshes[I].Get()!=Visible[I].Mesh.Get() ||
+           (HairCopies[I]!=nullptr && !IsValid(HairCopies[I]))){StopHair();break;}
     auto* Material=M->GetMaterial(HairSlot);
     float Enabled=0;
     UTexture* Map=nullptr;
@@ -73,7 +142,7 @@ bool UVRLFaceFrame::UpdateHair(const FVector& Origin,const FVector& Right,const 
     if(!Capture){
         auto* RT=EditorMask.Get();
         LiveSlot=HairSlot;
-        LastSource=Source;
+        ActiveParts=Visible;
         if(World->IsGameWorld()){
             // Runtime copies keep characters independent even with a shared parent material.
             RT=NewObject<UTextureRenderTarget2D>(this,NAME_None,RF_Transient);
@@ -86,7 +155,7 @@ bool UVRLFaceFrame::UpdateHair(const FVector& Origin,const FVector& Right,const 
             LiveMI->SetTextureParameterValue(TEXT("FringeLive"),RT);
             M->SetMaterial(HairSlot,LiveMI);
         }
-        Capture=NewObject<USceneCaptureComponent2D>(GetOwner(),NAME_None,RF_Transient|RF_DuplicateTransient);
+        Capture=NewObject<USceneCaptureComponent2D>(GetOwner()?static_cast<UObject*>(GetOwner()):this,NAME_None,RF_Transient|RF_DuplicateTransient);
         Capture->bCaptureEveryFrame=false;
         Capture->bCaptureOnMovement=false;
         Capture->ProjectionType=ECameraProjectionMode::Orthographic;
@@ -99,10 +168,22 @@ bool UVRLFaceFrame::UpdateHair(const FVector& Origin,const FVector& Right,const 
         Capture->ShowFlags.SetAtmosphere(false);
         Capture->ShowFlags.SetFog(false);
         Capture->ShowFlags.SetPostProcessing(false);
-        Capture->ShowOnlyComponent(Source);
-        Capture->RegisterComponent();
+        Capture->PostProcessSettings.bOverride_UserFlags=true;
+        Capture->PostProcessSettings.UserFlags=0x56524F;
+        for(const auto& Part:ActiveParts){
+            auto* Source=Part.Mesh.Get();
+            ActiveMeshes.Add(Source);
+            const bool Filter=Part.Slots.Num()!=Source->GetNumMaterials();
+            auto* Copy=Filter?MakeHairCopy(Source,Part.Slots):nullptr;
+            if(Filter && !Copy){StopHair();return false;}
+            HairCopies.Add(Copy);
+            Capture->ShowOnlyComponent(Copy?Copy:Source);
+        }
+        Capture->RegisterComponentWithWorld(World);
     }
     if(CaptureFrame!=GFrameCounter){
+        for(int32 I=0;I<HairCopies.Num();++I)if(auto* Copy=HairCopies[I].Get())
+            Copy->SetWorldTransform(ActiveMeshes[I]->GetComponentTransform());
         CaptureFrame=GFrameCounter;
         const float Width=Right.Size()*3.4f;
         Capture->OrthoWidth=Width;
@@ -126,12 +207,15 @@ bool UVRLFaceFrame::Refresh()
 {
     auto* M=Target.Get();
     if(Bound.Get()!=M) ClearFrame();
-    if(!IsValid(M) || M->GetBoneIndex(HeadBone)<0 || M->GetBoneIndex(LeftEye)<0 || M->GetBoneIndex(RightEye)<0)
+    if(!IsValid(M) || !M->DoesSocketExist(HeadBone) || (!bUseAnchors && (!M->DoesSocketExist(LeftEye) || !M->DoesSocketExist(RightEye))))
     {ClearFrame();return false;}
-    const FVector A=M->GetSocketLocation(LeftEye), B=M->GetSocketLocation(RightEye);
+    auto H=M->GetSocketTransform(HeadBone);
+    const FVector A=bUseAnchors?H.TransformPosition(LocalA):M->GetSocketLocation(LeftEye);
+    const FVector B=bUseAnchors?H.TransformPosition(LocalB):M->GetSocketLocation(RightEye);
     FVector R=B-A;
     const FVector Head=M->GetSocketLocation(HeadBone);
     FVector Up=M->GetBoneIndex(NeckBone)>=0 ? Head-M->GetSocketLocation(NeckBone) : M->GetUpVector();
+    if(bUseAnchors)Up=H.TransformVectorNoScale(LocalUp);
     FVector F=FVector::CrossProduct(R,Up).GetSafeNormal();
     if(R.Size()<.001 || F.IsNearlyZero()){ClearFrame();return false;}
     if(FlipForward){F=-F;R=-R;}
@@ -189,7 +273,7 @@ void UVRLFaceFrame::OnRegister()
         EditorTick=FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateWeakLambda(this,[this](float){
             const auto* Light=FollowLight.Get();
             const FVector Dir=Light ? -Light->GetActorForwardVector() : FVector::ZeroVector;
-            if(DynamicHair || Capture || NormalReceivers.Num() || SavedNormals.Num() || !Dir.Equals(LastDirection,1.e-6)) Refresh();
+            if(bUseAnchors || DynamicHair || Capture || NormalReceivers.Num() || SavedNormals.Num() || !Dir.Equals(LastDirection,1.e-6)) Refresh();
             return true;
         }));
 #endif

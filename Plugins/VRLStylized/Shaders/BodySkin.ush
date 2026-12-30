@@ -54,7 +54,31 @@ if(LineWidth>0){
 float faceFeather=max(FaceSoftness,.001);
 float sdfBand=smoothstep(-faceFeather,faceFeather,signedFace);
 sdfBand=lerp(1,sdfBand,smoothstep(.01,.1,length(float3(axes,fLight))));
-lightBand=lerp(lightBand,sdfBand,faceMix);
+// Bake plane in eye spans, independent of artistic SDF shifts.
+float fringeMask=0;
+if(FringeEnabled>.5 && span>.001){
+    float2 planeSize=float2(3,3.4);
+    float2 plane=float2(dot(localDelta,rightDir),dot(localDelta,upDir))/planeSize;
+    float2 ray=float2(lr,dot(L,upDir));
+    float2 uvB=plane+.5+ray*FringeDistance*planeSize.x/planeSize+float2(0,FringeDrop);
+    float bounds=1-smoothstep(.47,.5,max(abs(uvB.x-.5),abs(uvB.y-.5)));
+    float forehead=smoothstep(-.18,-.04,plane.y)*(1-smoothstep(.35,.46,abs(plane.x)));
+    float coverage;
+    [branch] if(length(FaceAxisF.rgb)>1.5){
+        // Orthographic capture faces the head. Screen X is reversed and alpha is transmittance.
+        float2 liveUV=.5-(uvB-.5)*planeSize/3.4;
+        coverage=1-Texture2DSampleLevel(FringeLive,FringeLiveSampler,saturate(liveUV),FringeSoftness).a;
+    }else{
+        coverage=Texture2DSampleLevel(FringeMap,FringeMapSampler,saturate(float2(uvB.x,1-uvB.y)),FringeSoftness).r;
+    }
+    fringeMask=coverage*bounds*forehead*faceRegion*smoothstep(-.35,.1,fLight);
+}
+// Keep the raw SDF and fringe masks independent for Shadow Overlap.
+float fringeWeight=saturate(fringeMask*FringeStrength);
+float sdfDark=(1-sdfBand)*faceMix;
+float unified=(FringeBlend>1.5 && FringeBlend<2.5)?faceMix:0;
+float faceBand=unified>0?min(sdfBand,1-fringeWeight):sdfBand;
+lightBand=lerp(lightBand,faceBand,faceMix);
 dist=lerp(dist,signedFace,faceMix);
 slope=lerp(slope,faceSpan,faceMix);
 float t = lightBand*2-1;
@@ -77,7 +101,7 @@ if (SkinMode>.5) {
     skinRGB=KeyStrength*(lerp(darkRGB,lightRGB,lightBand)+baseRGB*Warmth.rgb*(scatterAmount*wrap+trans))+baseRGB*Fill;
 }
 float widthPx=LineWidth;
-float opacity=LineOpacity;
+float opacity=LineOpacity*(1-unified*fringeWeight);
 float radius=max(.5,widthPx*.5);
 float softnessPx=.5+radius*LineFeather;
 float px=abs(dist)/max(slope,.00001);
@@ -93,28 +117,16 @@ if(dbg==7) return faceRegion.xxx;
 if(dbg==8) return (faceRegion*sdfBand).xxx;
 if(dbg==6) return SkinMask.rrr;
 float3 shaded=lerp(baseRGB*lerp(ShadowTint.rgb,1,body),skinRGB,max(faceMix,saturate(SkinMask.r*SkinAmount)));
-// Bake plane in eye spans, independent of artistic SDF shifts.
-float fringeMask=0;
-if(FringeEnabled>.5 && span>.001){
-    float2 planeSize=float2(3,3.4);
-    float2 plane=float2(dot(localDelta,rightDir),dot(localDelta,upDir))/planeSize;
-    float2 ray=float2(lr,dot(L,upDir));
-    float2 uvB=plane+.5+ray*FringeDistance*planeSize.x/planeSize+float2(0,FringeDrop);
-    float bounds=1-smoothstep(.47,.5,max(abs(uvB.x-.5),abs(uvB.y-.5)));
-    float forehead=smoothstep(-.18,-.04,plane.y)*(1-smoothstep(.35,.46,abs(plane.x)));
-    float coverage;
-    [branch] if(length(FaceAxisF.rgb)>1.5){
-        // Orthographic capture faces the head. Screen X is reversed and alpha is transmittance.
-        float2 liveUV=.5-(uvB-.5)*planeSize/3.4;
-        coverage=1-Texture2DSampleLevel(FringeLive,FringeLiveSampler,saturate(liveUV),FringeSoftness).a;
-    }else{
-        coverage=Texture2DSampleLevel(FringeMap,FringeMapSampler,saturate(float2(uvB.x,1-uvB.y)),FringeSoftness).r;
-    }
-    fringeMask=coverage*bounds*forehead*faceRegion*smoothstep(-.35,.1,fLight);
-}
+// Composite fringe after surface lighting, before socket lighting.
 if(dbg==12) return fringeMask.xxx;
-float fringeAmount=saturate(fringeMask*FringeStrength)*(1-saturate(FringeProtection)*faceMix*(1-sdfBand));
-shaded*=lerp(float3(1,1,1),FringeTint.rgb,fringeAmount);
+float3 fringeFactor=lerp(float3(1,1,1),FringeTint.rgb,fringeWeight*(1-unified));
+if(FringeBlend>.5 && unified==0 && sdfDark>0 && fringeWeight>0){
+    // The face is already shaded. Apply only the remaining per-channel attenuation.
+    float3 faceFactor=lerp(float3(1,1,1),saturate(ShadowTint.rgb),sdfDark);
+    float3 darkest=min(1.0,fringeFactor/max(faceFactor,.0001));
+    fringeFactor=lerp(fringeFactor,darkest,FringeBlend>2.5?saturate(FringeProtection):1);
+}
+shaded*=fringeFactor;
 // Socket centers use UE UV0. The local Y axis points up as in the Unity controls.
 if(SocketFill<=0 && (dbg<9 || dbg>11)) return shaded;
 float2 eyeUV=frac(UV.xy);

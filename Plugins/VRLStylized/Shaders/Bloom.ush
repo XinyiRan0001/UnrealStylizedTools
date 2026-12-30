@@ -1,0 +1,38 @@
+// All three intermediate textures use half the viewport dimensions.
+#if VRL_STAGE==6
+float3 radiance=Scene.rgb*View.OneOverPreExposure;
+if(EmissionOnly>.5){
+    float2 uv=GetViewportUV(Parameters);
+    float2 pixel=View.ViewSizeAndInvSize.zw;
+    radiance=0;
+    // Reject hidden emitters before downsampling so silhouettes do not leak.
+    [unroll] for(int j=0;j<4;j++){
+        float2 tap=saturate(uv+(float2(j&1,j>>1)-.5)*pixel);
+        float4 e=Texture2DSampleLevel(EmissionBuffer,EmissionBufferSampler,tap,0);
+        float2 depthUV=ViewportUVToSceneTextureUV(tap,PPI_SceneDepth);
+        float z=SceneTextureLookup(depthUV,PPI_SceneDepth,false).r;
+        if(e.a>0 && abs(z-e.a)<=max(.01,.002*z)) radiance+=.25*e.rgb;
+    }
+}
+radiance=max(0,radiance);
+float peak=max(radiance.r,max(radiance.g,radiance.b));
+float k=max(.0001,BloomSettings.x*BloomSoftness);
+float knee=clamp(peak-BloomSettings.x+k,0,2*k);
+float excess=max(peak-BloomSettings.x,knee*knee/(4*k));
+return radiance*saturate(excess/max(peak,.0001));
+#elif VRL_STAGE==7 || VRL_STAGE==8
+float2 stepUV=float2(VRL_STAGE==7,VRL_STAGE==8)*(BloomSettings.z/16.);
+float3 sum=SceneTextureFetch(PPI_UserSceneTexture0,float2(0,0)).rgb;
+float total=1;
+[unroll] for(int i=1;i<=8;i++){
+    float weight=exp2(-.076*i*i);
+    sum+=weight*(SceneTextureFetch(PPI_UserSceneTexture0,stepUV*i).rgb+
+                 SceneTextureFetch(PPI_UserSceneTexture0,-stepUV*i).rgb);
+    total+=2*weight;
+}
+return sum/total;
+#else
+float3 glow=SceneTextureFetch(PPI_UserSceneTexture0,float2(0,0)).rgb;
+return Scene.rgb+glow*GlowTint.rgb*BloomSettings.y*View.PreExposure;
+#endif
+#undef VRL_STAGE

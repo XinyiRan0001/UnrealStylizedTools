@@ -1,0 +1,30 @@
+float3 capBase=vrlBase;
+float3 toonPalette=lerp(lit.xxx,lerp(ShadowTint.rgb,1,lit),CelStrength);
+if(coolStyle){
+    float halfLambert=lerp(saturate(dot(toonN,L)*.5+.5),paintTarget,paintAmount);
+    float3 coolWarm=lerp(CoolColor.rgb,WarmColor.rgb,lit)*halfLambert;
+    float3 facePalette=lerp(CoolColor.rgb,WarmColor.rgb,lerp(face,paintTarget,paintAmount));
+    toonPalette=lerp(coolWarm,facePalette,saturate(FaceWeight));
+}else if(RampAssigned>.5 && RampStrength>0){
+    float rampCoord=lerp(saturate(dot(toonN,L)*.5+.5),paintTarget,paintAmount);
+    float3 mapRGB=Texture2DSampleLevel(RampMap,RampMapSampler,float2(rampCoord,.5),0).rgb;
+    toonPalette=lerp(toonPalette,mapRGB,RampStrength);
+}
+capBase*=rigRGB*toonPalette+ambientTint*sky*AmbientStrength;
+// Match the Unity pixel-width terminator, independent of painted shadow edges.
+if(LineWidth>0){
+    float ndlRamp=dot(toonN,L);
+    float fieldRamp=lerp(min((ndlRamp-Threshold)*.5,.5),saturate(ndlRamp*.5+.5)-RampPivot,coolStyle?0:RampAssigned*RampStrength);
+    float slopeRamp=length(float2(ddx(fieldRamp),ddy(fieldRamp)));
+    float radiusRamp=max(.5,LineWidth*.5);
+    float featherRamp=.5+radiusRamp*LineFeather;
+    float edgeRamp=step(.00001,slopeRamp)*(1-smoothstep(radiusRamp-featherRamp,radiusRamp+featherRamp,abs(fieldRamp)/max(slopeRamp,.00001)));
+    capBase=lerp(capBase,LineColor.rgb,edgeRamp*(1-paintAmount)*LineOpacity*saturate(LineWidth));
+}
+// Cloth coverage
+if(HairEnabled<.5 && StylizedSpecular<.5 && SpecularStrength>0){
+    float3 halfDir=L+Parameters.CameraVector;
+    float highlight=pow(saturate(dot(toonN,halfDir/max(length(halfDir),1.e-6))),SpecularPower);
+    capBase+=rigRGB*smoothstep(.45,.55,highlight)*lit*SpecularStrength*(1-clothCoverage);
+}
+// Base lighting end

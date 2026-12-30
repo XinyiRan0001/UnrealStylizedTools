@@ -6,6 +6,15 @@
 
 class USkeletalMeshComponent;
 
+USTRUCT()
+struct VRLSTYLIZEDRUNTIME_API FVRLHairPart
+{
+    GENERATED_BODY()
+    UPROPERTY() TSoftObjectPtr<class UMeshComponent> Mesh;
+    UPROPERTY() TArray<int32> Slots;
+    bool operator==(const FVRLHairPart& B)const{return Mesh==B.Mesh && Slots==B.Slots;}
+};
+
 UCLASS(ClassGroup=(VRL),meta=(BlueprintSpawnableComponent))
 class VRLSTYLIZEDRUNTIME_API UVRLFaceFrame : public UActorComponent
 {
@@ -21,10 +30,20 @@ public:
     UPROPERTY(EditInstanceOnly,Category="Face") TSoftObjectPtr<class ADirectionalLight> FollowLight;
     UPROPERTY(EditInstanceOnly,Category="Dynamic Hair") TSoftObjectPtr<class UMeshComponent> HairSource;
     UPROPERTY(EditInstanceOnly,Category="Dynamic Hair") bool DynamicHair=false;
+    // Empty Parts keeps legacy single-mesh bindings intact.
+    UPROPERTY() TArray<FVRLHairPart> HairParts;
+    UPROPERTY() TObjectPtr<class UMaterialInterface> HairMaterial;
+    UPROPERTY() TObjectPtr<class UMaterialInterface> CasterMaterial;
+    bool HasHairSource() const;
     UPROPERTY() int32 HairSlot=INDEX_NONE;
     UPROPERTY() TObjectPtr<class UTextureRenderTarget2D> EditorMask;
     bool IsCapturingHair() const {return Capture!=nullptr;}
     UPROPERTY(VisibleInstanceOnly,Category="Hair Normals") TArray<TSoftObjectPtr<class UMeshComponent>> NormalReceivers;
+    UPROPERTY(VisibleInstanceOnly,Category="Face") bool bUseAnchors=false;
+    UPROPERTY() FVector LocalA=FVector::ZeroVector;
+    UPROPERTY() FVector LocalB=FVector::ZeroVector;
+    UPROPERTY() FVector LocalUp=FVector::UpVector;
+    void SetAnchors(FVector A,FVector B,FVector Up);
     bool Refresh();
     bool Detect();
     virtual void OnRegister() override;
@@ -40,7 +59,10 @@ private:
     UPROPERTY(Transient,DuplicateTransient) TObjectPtr<class USceneCaptureComponent2D> Capture;
     UPROPERTY(Transient,DuplicateTransient) TObjectPtr<class UMaterialInstanceDynamic> LiveMI;
     UPROPERTY(Transient,DuplicateTransient) TObjectPtr<class UMaterialInterface> ParentMI;
-    TWeakObjectPtr<UMeshComponent> LastSource;
+    UPROPERTY(Transient,DuplicateTransient) TArray<TObjectPtr<UMeshComponent>> HairCopies;
+    TArray<FVRLHairPart> ActiveParts;
+    TArray<TWeakObjectPtr<UMeshComponent>> ActiveMeshes;
+    UMeshComponent* MakeHairCopy(UMeshComponent* Source,const TArray<int32>& Slots);
     int32 LiveSlot=INDEX_NONE;
     uint64 CaptureFrame=MAX_uint64;
     void StopHair();

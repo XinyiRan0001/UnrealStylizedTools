@@ -1,0 +1,27 @@
+// Shared after raw albedo debug and edited normals, before any diffuse light.
+float3 vrlBase=BaseTint.rgb*Albedo.rgb;
+float vrlLuma=dot(vrlBase,float3(.2126,.7152,.0722));
+vrlBase=max(lerp(vrlLuma.xxx,vrlBase,ColorSaturation),0);
+if(TextureSimplify>0){
+    float levels=clamp(round(ColorSteps),2.,16.)-1;
+    float3 displayColor=pow(saturate(vrlBase),1./2.2);
+    vrlBase=lerp(vrlBase,pow(round(displayColor*levels)/levels,2.2),TextureSimplify);
+}
+bool coolStyle=MaterialStyle>.5;
+float3 ambientTint=coolStyle?CoolColor.rgb:ShadowTint.rgb;
+float3 toonN=normalize(NormalWS);
+// Evaluate the scene skylight's diffuse spherical harmonics in world space.
+#if defined(SkyIrradianceEnvironmentMap)
+    #define VRL_SH SkyIrradianceEnvironmentMap
+#elif FEATURE_LEVEL <= FEATURE_LEVEL_ES3_1
+    #define VRL_SH View.MobileSkyIrradianceEnvironmentMap
+#else
+    #define VRL_SH View.SkyIrradianceEnvironmentMap
+#endif
+float4 shLinear=float4(toonN,1);
+float4 shQuadratic=toonN.xyzz*toonN.yzzx;
+float3 sky=VRL_SH[6].rgb*(toonN.x*toonN.x-toonN.y*toonN.y);
+[unroll] for(int ch=0;ch<3;ch++)
+    sky[ch]+=dot(VRL_SH[ch],shLinear)+dot(VRL_SH[ch+3],shQuadratic);
+#undef VRL_SH
+sky=max(sky,0)*View.SkyLightColor.rgb;

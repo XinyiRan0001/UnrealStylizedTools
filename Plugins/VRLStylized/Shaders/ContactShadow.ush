@@ -1,0 +1,48 @@
+// Unity contact mask and ray march. Scene and capture depths are in centimeters.
+float2 uv=GetViewportUV(Parameters);
+float4 c=Texture2DSampleLevel(OutlineBuffer,OutlineBufferSampler,uv,0);
+float z=c.a;
+if((c.b<=0 && c.r<=0)||z<=0||abs(z-DepthInput.r)>max(.01,.002*z)) return Scene.rgb;
+float2 enc=c.rg/max(.00001,c.b);
+float receive=1,protection=0;
+if(c.b<=0){
+    float packedX=round((c.r-1)*1024);
+    enc=float2(fmod(packedX,32)/31,c.g);
+    receive=floor(packedX/32)/31;
+    protection=1;
+}else if(c.b<.4){
+    float dataB=c.b*64;
+    protection=(floor(dataB)-1)/15;
+    receive=frac(dataB)*2;
+}else if(c.b<=1) receive=2*c.b-1;
+else if(c.b>2.5) receive=(floor(c.b)-3)/31;
+float2 xy=enc*2-1;
+float3 n=float3(xy,1-abs(xy.x)-abs(xy.y));
+n.xy-=saturate(-n.z)*float2(xy.x<0?-1:1,xy.y<0?-1:1);
+float3 sunDir=ContactLight.rgb;
+receive*=saturate(1-ProtectFace*protection)*smoothstep(0,.15,dot(normalize(n),sunDir));
+if(receive<=0) return Scene.rgb;
+float3 ray=float3(dot(sunDir,ResolvedView.ViewRight.xyz),dot(sunDir,ResolvedView.ViewUp.xyz),dot(sunDir,ResolvedView.ViewForward.xyz))*ContactSettings.x;
+float4 delta=mul(float4(ray,0),View.ViewToClip);
+float w=z*View.ViewToClip[2][3]+View.ViewToClip[3][3];
+float2 offset=delta.xy*float2(.5,-.5)-(uv-.5)*delta.w;
+float bias=max(ContactSettings.z,z*.0006);
+float thickness=ContactSettings.y;
+float hit=0;
+[loop] for(int k=1;k<=16;k++){
+    float t=k/16.;
+    float rz=z+ray.z*t;
+    if(rz<=0)break;
+    float2 tap=uv+offset*t/max(w+delta.w*t,.0001);
+    if(any(tap<0)||any(tap>=1))break;
+    float4 blocker=Texture2DSampleLevel(OutlineBuffer,OutlineBufferSampler,tap,0);
+    if((blocker.b<=0 && blocker.r<=0)||blocker.a<=0)continue;
+    float gap=min(rz,z)-blocker.a;
+    if(gap<=bias || max(rz,z)-blocker.a>=thickness)continue;
+    float sceneZ=SceneTextureFetch(PPI_SceneDepth,round((tap-uv)*View.ViewSizeAndInvSize.xy)).r;
+    if(abs(sceneZ-blocker.a)>max(.01,.002*sceneZ))continue;
+    float occ=smoothstep(bias,2*bias,gap)*(1-smoothstep(.7*thickness,thickness,max(rz,z)-blocker.a));
+    hit=max(hit,occ*(1-smoothstep(1-max(.001,ContactSoftness),1.0625,t)));
+}
+return Scene.rgb*lerp(float3(1,1,1),ContactTint.rgb,saturate(hit*receive*ContactStrength));
+#undef VRL_STAGE

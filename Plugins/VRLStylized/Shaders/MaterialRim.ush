@@ -1,0 +1,5 @@
+// Directional material rim, independent of the screen-space pass and rig rim.
+float rimView=pow(1-saturate(dot(toonN,Parameters.CameraVector)),max(.001,RimPower));
+float rimWeight=smoothstep(.25,.65,rimView)*saturate(dot(toonN,L)*.5+.5);
+debugRim=RimColor.rgb*RimStrength*rigRGB*rimWeight*(1-vrlClean);
+capBase+=debugRim;

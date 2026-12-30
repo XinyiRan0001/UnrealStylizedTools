@@ -1,0 +1,33 @@
+// ClothReflection. Derive the U direction from UV0 even when mesh tangents are absent.
+[branch] if(ClothEnabled>.5 && HairEnabled<.5){
+    float3 nCloth=normalize(NormalWS);
+    float3 vCloth=Parameters.CameraVector;
+    float3 sunCloth=ResolvedView.AtmosphereLightDirection[0].xyz;
+    float3 lCloth=dot(sunCloth,sunCloth)>.5 ? normalize(sunCloth) : L;
+    float3 hCloth=vCloth+lCloth;
+    hCloth/=max(length(hCloth),1.e-7);
+    float nhCloth=saturate(dot(nCloth,hCloth));
+    float spreadCloth=lerp(.075,.65,ClothRoughness*ClothRoughness);
+    float distCloth=saturate(1-nhCloth*nhCloth);
+    if(ClothStretch>0){
+        // Unity UVs point up. The axis sign cancels in the squared projection.
+        float2 uvCloth=UV*float2(1,-1);
+        float2 du=ddx(uvCloth),dv=ddy(uvCloth);
+        float3 pCloth=Parameters.WorldPosition_CamRelative*.01;
+        float3 axisCloth=ddx(pCloth)*dv.y-ddy(pCloth)*du.y;
+        axisCloth-=nCloth*dot(nCloth,axisCloth);
+        float lenCloth=dot(axisCloth,axisCloth);
+        if(lenCloth>1.e-20 && abs(du.x*dv.y-dv.x*du.y)>1.e-12){
+            axisCloth*=rsqrt(lenCloth);
+            float snCloth,csCloth;
+            sincos(radians(ClothAngle),snCloth,csCloth);
+            float alongCloth=dot(csCloth*axisCloth+snCloth*cross(nCloth,axisCloth),hCloth);
+            distCloth=max(0,distCloth-.96*ClothStretch*alongCloth*alongCloth);
+        }
+    }
+    float shineCloth=exp2(-distCloth/(spreadCloth*spreadCloth))*nhCloth*ClothGloss;
+    float edgeCloth=pow(1-saturate(dot(nCloth,vCloth)),lerp(5.,1.25,ClothRoughness))*ClothSheen;
+    float lightCloth=smoothstep(-.12,.55,dot(nCloth,lCloth));
+    float3 fiberCloth=ClothTint.rgb*lerp(float3(1,1,1),/*Tint*/Albedo.rgb,.35);
+    capBase+=fiberCloth*((shineCloth+edgeCloth)*lightCloth*clothCoverage);
+}

@@ -1,0 +1,36 @@
+// Shared UV0 samples are linear. Keep outline, emission and brow capture branches intact.
+float paintValue=0;
+if(PaintEnabled>.5 && PaintStrength>0){
+    float red=saturate(PaintMap.r);
+    if(PaintInvert>.5) red=1-red;
+    float signedMask=PaintMode<.5?red-1:(PaintMode<1.5?1-red:2*red-1);
+    if(PaintMode>1.5 && abs(signedMask)<.004) signedMask=0;
+    paintValue=signedMask*saturate(PaintStrength);
+}
+float paintAmount=abs(paintValue);
+float paintTarget=step(0.,paintValue);
+float normalAmount=0;
+[branch] if(EditNormals>.5 && EditWeight>0){
+    float3 axisLocal=EditAxis.rgb/max(length(EditAxis.rgb),1.e-8);
+    float3 pLocal=WSMultiplyDemote(GetWorldPosition(Parameters),GetWorldToLocal(Parameters))-EditCenter.rgb;
+    float3 goal=axisLocal;
+    if(EditShape>1.5) goal=pLocal-axisLocal*dot(axisLocal,pLocal);
+    else if(EditShape>.5) goal=pLocal/max(EditRadii.rgb*EditRadii.rgb,.0001);
+    if(dot(goal,goal)>1.e-16){
+        // Inverse transpose preserves normals under nonuniform object scaling.
+        float3 targetWS=mul((float3x3)GetWorldToLocalDF(Parameters).M,goal);
+        float amount=saturate(EditWeight)*saturate(EditMask.r);
+        float3 blendedWS=lerp(normalize(NormalWS),targetWS/max(length(targetWS),1.e-12),amount);
+        if(amount>0 && dot(blendedWS,blendedWS)>1.e-8){
+            NormalWS=normalize(blendedWS);
+            normalAmount=amount;
+        }
+    }
+}
+if(vrlView==2) return normalize(NormalWS)*.5+.5;
+if(vrlView==10) return (paintValue*.5+.5).xxx;
+if(vrlView==0 && ArtPreview>.5){
+    if(ArtPreview<1.5)return (paintValue*.5+.5).xxx;
+    if(ArtPreview<2.5)return normalize(NormalWS)*.5+.5;
+    return EditMask.rrr;
+}

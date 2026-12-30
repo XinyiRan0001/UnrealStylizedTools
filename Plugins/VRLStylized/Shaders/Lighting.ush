@@ -1,0 +1,18 @@
+// Unity's wrapped fill and directional normal rim, before fringe and sockets.
+if(rigActive){
+    float3 rigN=normalize(NormalWS);
+    if(RigFill.w>0){
+        float rigWrap=saturate((dot(rigN,RigFillAxis.xyz)+.35)/1.35);
+        float rigShadow=1-.75*saturate(dot(rigN,L));
+        capBase+=/*Tint*/Albedo.rgb*RigFill.rgb*rigWrap*rigShadow;
+    }
+    if(RigRim.w>0){
+        float rigFacing=saturate(dot(rigN,Parameters.CameraVector));
+        float rigWidth=RigRimAxis.w;
+        float rigFeather=max(.001,max(.5*fwidth(rigFacing),rigWidth*RigFillAxis.w));
+        float rigEdge=1-smoothstep(rigWidth-rigFeather,rigWidth+rigFeather,rigFacing);
+        float3 rimContribution=RigRim.rgb*rigEdge*smoothstep(-.1,.65,dot(rigN,RigRimAxis.xyz));
+        debugRim+=rimContribution;
+        capBase+=rimContribution;
+    }
+}

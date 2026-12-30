@@ -6,7 +6,7 @@
     sincos(radians(MatCapRotation),capSin,capCos);
     float2 capUV=.5+float2(capCos*capP.x+capSin*capP.y,capCos*capP.y-capSin*capP.x)*float2(.5,-.5);
     float3 reflectionRGB=Texture2DSample(MatCapMap,MatCapMapSampler,clamp(capUV,.002,.998)).rgb*MatCapTint.rgb;
-    float capWeight=saturate(Texture2DSample(MatCapMask,MatCapMaskSampler,UV).r*MatCapIntensity);
+    float capWeight=saturate(Texture2DSample(MatCapMask,View.MaterialTextureBilinearWrapedSampler,UV).r*MatCapIntensity);
     float3 capResult=MatCapBlend<.5?capBase+reflectionRGB:(MatCapBlend<1.5?capBase*reflectionRGB:reflectionRGB);
     capBase=lerp(capBase,capResult,capWeight);
 }

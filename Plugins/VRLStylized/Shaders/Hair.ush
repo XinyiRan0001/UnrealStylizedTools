@@ -30,7 +30,7 @@ float3 hairLight=0;
     float firstBand = 1 - smoothstep(HairWidth-hairFeather,HairWidth+hairFeather,abs(hairDistance));
     float secondaryWidth = HairWidth * 0.55;
     float secondBand = 1 - smoothstep(secondaryWidth-hairFeather,secondaryWidth+hairFeather,abs(hairDistance-HairSecondaryOffset));
-    float mask = Texture2DSample(HairMask,HairMaskSampler,UV).r;
+    float mask = Texture2DSample(HairMask,View.MaterialTextureBilinearWrapedSampler,UV).r;
     float visibility = mask * smoothstep(0,0.45,dot(hairN,L)) *
                        saturate(dot(hairN,hairView)*4);
     float3 highlights = (firstBand * HairColor.rgb + secondBand * HairSecondaryColor.rgb * HairSecondary) *

@@ -1,0 +1,14 @@
+float2 uv=GetViewportUV(Parameters);
+float4 cover=Texture2DSampleLevel(OutlineBuffer,OutlineBufferSampler,uv,0);
+float strength=cover.b>2.5 ? saturate(frac(cover.b)*2) : saturate(cover.b-1);
+if(strength<.001 || abs(cover.a-DepthInput.r)>max(.01,.002*DepthInput.r))return Scene.rgb;
+float4 feature=Texture2DSampleLevel(FeatureBuffer,FeatureBufferSampler,uv,0);
+float separation=feature.a-cover.a;
+if(separation<0 || separation>50.)return Scene.rgb;
+uint3 packed=(uint3)round(saturate(feature.rgb)*2048);
+uint tag=(packed.x&15)+((packed.y&15)<<4)+((packed.z&15)<<8);
+float maxGap=.1*exp2((tag>>6)*(log2(500.)/63.));
+float opacity=strength*((tag&63)/63.)*(1-smoothstep(maxGap*.75,maxGap,separation));
+float3 rgb=float3(packed>>4)/127.;
+return lerp(Scene.rgb,rgb*rgb*View.PreExposure,saturate(opacity));
+#undef VRL_STAGE

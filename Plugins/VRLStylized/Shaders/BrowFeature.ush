@@ -1,0 +1,22 @@
+// A separate main-view capture excludes fringe meshes. Its alpha stores eye depth in cm.
+if(View.PostVolumeUserFlags==0x56524D){
+    if(BrowRole<1.5) return 0;
+    float2 p=frac(float2(UV.x,1-UV.y));
+    bool a=all(p>=float2(Brow00,Brow01)) && all(p<float2(Brow02,Brow03));
+    bool b=all(p>=float2(Brow10,Brow11)) && all(p<float2(Brow12,Brow13));
+    float mask=1;
+    if(BrowSource<.5)mask=(a||b)?1:0;
+    else if(BrowSource<1.5)mask=FeatureMaskSet*Texture2DSampleLevel(FeatureMask,FeatureMaskSampler,UV,0).r;
+    float3 facing=normalize(NormalWS);
+    // Head frame
+    float alpha=saturate(mask*smoothstep(0,max(.001,BrowFade),dot(facing,Parameters.CameraVector)));
+    if(alpha<.5/63) return 0;
+    // Each FP16 channel stores an exact 11-bit integer. Keep 7 bits of perceptual
+    // color per channel, plus 6 bits each for coverage and logarithmic distance.
+    float3 rgb=saturate(/*Tint*/Albedo.rgb*BrowTint.rgb);
+    uint opacityCode=(uint)round(alpha*63);
+    uint gapCode=(uint)round(saturate(log2(max(.001,BrowDistance)*1000)/log2(500.))*63);
+    uint tag=opacityCode+(gapCode<<6);
+    float3 packed=round(sqrt(rgb)*127)*16+float3(tag&15,(tag>>4)&15,(tag>>8)&15);
+    return packed*(View.OneOverPreExposure/2048.);
+}

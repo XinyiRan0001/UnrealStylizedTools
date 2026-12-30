@@ -1,0 +1,21 @@
+// Run after VRL bloom and before tonemapping. Work in scene-linear HDR.
+if(CharacterOnly>.5){
+    float4 surface=Texture2DSampleLevel(OutlineBuffer,OutlineBufferSampler,GetViewportUV(Parameters),0);
+    // R-only pixels identify eye sockets. Reject occluded Toon geometry.
+    if((surface.b<=0 && surface.r<=0) || surface.a<=0 ||
+       abs(surface.a-DepthInput.r)>max(.01,.002*DepthInput.r)) return Scene.rgb;
+}
+float3 rgb=Scene.rgb*View.OneOverPreExposure;
+float warm=GradeBalance.x*.55;
+float magenta=GradeBalance.y*.25;
+rgb*=exp2(GradeTone.x+float3(warm+magenta,-magenta*2,-warm+magenta));
+const float3 weights=float3(.2126,.7152,.0722);
+float luma=dot(rgb,weights);
+rgb=lerp(luma.xxx,rgb,1+GradeTone.z);
+rgb=max(0,(rgb-.18)*(1+GradeTone.y)+.18);
+float value=dot(rgb,weights)*exp2(-2*GradeBalance.z);
+float dark=1-smoothstep(.02,.25,value);
+float bright=smoothstep(.25,.85,value);
+rgb*=dark*GradeShadows.rgb+(1-dark-bright)*GradeMidtones.rgb+bright*GradeHighlights.rgb;
+return lerp(Scene.rgb,rgb*View.PreExposure,GradeStrength);
+#undef VRL_STAGE

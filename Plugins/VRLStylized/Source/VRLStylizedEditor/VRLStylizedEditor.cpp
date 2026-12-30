@@ -1,13 +1,48 @@
 #include "CoreMinimal.h"
+#include "LevelEditorViewport.h"
+#include "ImageUtils.h"
+#include "Animation/AnimSequence.h"
+#include "Animation/Skeleton.h"
+#include "Engine/SkeletalMesh.h"
+#include "Animation/SkeletalMeshActor.h"
+#include "Widgets/Layout/SExpandableArea.h"
+#include "Materials/MaterialInstanceDynamic.h"
+#include "Camera/CameraComponent.h"
+#include "Components/SceneCaptureComponent2D.h"
+#include "Engine/TextureRenderTarget2D.h"
+#include "UObject/MetaData.h"
+#include "Misc/ScopeExit.h"
+#include "Widgets/Input/SSlider.h"
+#include "Widgets/SLeafWidget.h"
+#include "Widgets/SWindow.h"
+#include "Rendering/DrawElements.h"
 #include "Modules/ModuleManager.h"
 #include "Editor.h"
 #include "VRLFaceFrame.h"
+#include "VRLDeformationOutline.h"
+#include "VRLToonRamp.h"
+#include "VRLMaterialBackup.h"
+#include "VRLStylePresets.h"
+#include "Components/InstancedStaticMeshComponent.h"
+#include "PixelFormat.h"
+#include "Components/DirectionalLightComponent.h"
+#include "FileHelpers.h"
+#include "PropertyCustomizationHelpers.h"
+#include "VRLInnerOutline.h"
+#include "VRLLightingController.h"
+#include "Components/DirectionalLightComponent.h"
+#include "PropertyEditorModule.h"
+#include "IDetailsView.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Rendering/SkeletalMeshRenderData.h"
+#include "Rendering/SkinWeightVertexBuffer.h"
 #include "SkeletalRenderPublic.h"
 #include "Engine/StaticMesh.h"
 #include "StaticMeshResources.h"
 #include "EngineUtils.h"
+#include "Engine/Engine.h"
+#include "Materials/MaterialParameterCollection.h"
+#include "Materials/MaterialParameterCollectionInstance.h"
 #include "Factories/MaterialInstanceConstantFactoryNew.h"
 #include "Widgets/Colors/SColorPicker.h"
 #include "Widgets/Colors/SColorBlock.h"
@@ -17,6 +52,10 @@
 #include "Framework/MultiBox/MultiBoxBuilder.h"
 #include "Misc/ConfigCacheIni.h"
 #include "Engine/Texture2D.h"
+#include "EditorFramework/AssetImportData.h"
+#include "ImageUtils.h"
+#include "Misc/FileHelper.h"
+#include "HAL/FileManager.h"
 #include "ContentBrowserModule.h"
 #include "IContentBrowserSingleton.h"
 #include "Engine/TextureRenderTarget2D.h"
@@ -42,14 +81,104 @@
 #include "Widgets/Text/STextBlock.h"
 #include "Framework/Docking/TabManager.h"
 
+#include "Materials/MaterialExpressionUtils.h"
+#include "Misc/AutomationTest.h"
 #include "VRLEnvironment.h"
 namespace VRL
 {
 static const FName TabId(TEXT("VRLStylizedTools"));
 static FText T(const FString& S) { return FText::FromString(S); }
 
+#include "FaceSDF.inl"
+#include "BrowPicker.inl"
+#include "ModelCompatibility.inl"
+#include "ToonRamp.inl"
+#include "SplitComparison.inl"
+#include "BatchMaterials.inl"
+#include "PresetStyles.inl"
+#include "ShaderPerformance.inl"
+#include "DeformationTest.inl"
+
 class SPanelTools final : public SCompoundWidget
 {
+    TWeakObjectPtr<AVRLInnerOutline> Inner;
+    TSharedPtr<IDetailsView> EdgeDetails,RimDetails,ContactDetails,BloomDetails,GradeDetails;
+    void ToggleScreenEffect(bool AVRLInnerOutline::*Setting,ECheckBoxState V){
+                if(!GEditor || GEditor->PlayWorld)return;
+                BindEdges();
+                FScopedTransaction Tx(T(TEXT("Toggle VRL screen effect")));
+                if(!Inner.IsValid() && V==ECheckBoxState::Checked){
+                    auto* World=GEditor->GetEditorWorldContext().World();
+                    FActorSpawnParameters Params;
+                    Params.OverrideLevel=World->PersistentLevel;
+                    Params.ObjectFlags|=RF_Transactional;
+                    if(auto* New=World->SpawnActor<AVRLInnerOutline>(Params)){
+                        New->SetActorLabel(TEXT("VRL Screen Effects"));
+                        New->SetIsSpatiallyLoaded(false);
+                    }
+                    BindEdges();
+                }
+                if(Inner.IsValid()){
+                    Inner->Modify();
+                    (Inner.Get()->*Setting)=V==ECheckBoxState::Checked;
+                    Inner->Refresh();
+                    GEditor->RedrawLevelEditingViewports();
+                }
+    }
+    TWeakObjectPtr<ADirectionalLight> LightingKey;
+    TWeakObjectPtr<UVRLLightingController> LightingRig;
+    TSharedPtr<IDetailsView> LightingDetails;
+    void BindLighting(){
+        if(!GEditor || GEditor->PlayWorld || !LightingDetails)return;
+        auto* World=GEditor->GetEditorWorldContext().World();
+        LightingKey=UVRLLightingController::FindKey(World);
+        auto* Rig=LightingKey.IsValid()?LightingKey->FindComponentByClass<UVRLLightingController>():nullptr;
+        if(Rig!=LightingRig.Get() || LightingRig.IsStale()){
+            LightingRig=Rig;
+            LightingDetails->SetObject(Rig);
+        }
+    }
+    void LightingAction(int32 Index){
+        BindLighting();
+        if(!GEditor || GEditor->PlayWorld)return;
+        auto* World=GEditor->GetEditorWorldContext().World();
+        if(!World)return;
+        FScopedTransaction Tx(T(TEXT("Edit Stylized Lighting")));
+        if(Index==-3 && !LightingKey.IsValid()){
+            FActorSpawnParameters P;
+            P.ObjectFlags|=RF_Transactional;
+            if(auto* Sun=World->SpawnActor<ADirectionalLight>(P)){
+                Sun->SetActorLabel(TEXT("VRL Key Light"));
+                Sun->GetRootComponent()->SetMobility(EComponentMobility::Movable);
+                Sun->SetActorRotation(FRotator(-35,145,0));
+                Sun->GetLightComponent()->SetIntensity(1);
+            }
+        }else if(Index==-2 && LightingKey.IsValid()){
+            UVRLLightingController::AddToKey(LightingKey.Get());
+        }else if(LightingRig.IsValid()){
+            LightingKey->Modify();
+            LightingRig->Modify();
+            if(Index==-1)LightingRig->RestoreOriginalKey();
+            else LightingRig->ApplyLightingPreset(Index);
+            LightingDetails->ForceRefresh();
+        }
+        BindLighting();
+        GEditor->RedrawLevelEditingViewports();
+    }
+    void BindEdges(){
+        AVRLInnerOutline* Actor=nullptr;
+        if(GEditor && GEditor->GetEditorWorldContext().World()){
+            for(TActorIterator<AVRLInnerOutline> It(GEditor->GetEditorWorldContext().World());It;++It){Actor=*It;break;}
+        }
+        if(Inner.Get()!=Actor || Inner.IsStale()){
+            Inner=Actor;
+            EdgeDetails->SetObject(Actor);
+            RimDetails->SetObject(Actor);
+            ContactDetails->SetObject(Actor);
+            BloomDetails->SetObject(Actor);
+            GradeDetails->SetObject(Actor);
+        }
+    }
     TWeakObjectPtr<AActor> Target;
     TWeakObjectPtr<UPrimitiveComponent> Mesh;
     int32 Slot = 0;
@@ -152,73 +281,62 @@ class SPanelTools final : public SCompoundWidget
         return MI && MI->GetMaterial()->GetName()==TEXT("M_VRLBodySkin");
     }
 
+    void Batch(EVRLBatch Op){
+        if(!GEditor || GEditor->PlayWorld){Status=TEXT("Stop Play mode before changing scene materials.");return;}
+        TArray<AActor*> Roots;
+        if(Pinned && Target.IsValid())Roots.Add(Target.Get());
+        else Roots=GEditor->GetEditorSubsystem<UEditorActorSubsystem>()->GetSelectedLevelActors();
+        if(Roots.IsEmpty() && Target.IsValid())Roots.Add(Target.Get());
+        TSet<AActor*> Actors;
+        for(auto* Root:Roots)if(IsValid(Root) && Root->GetWorld()==GEditor->GetEditorWorldContext().World()){
+            Actors.Add(Root);
+            TArray<AActor*> Children;Root->GetAttachedActors(Children,true,true);
+            for(auto* Child:Children)Actors.Add(Child);
+        }
+        TArray<UMeshComponent*> Parts;
+        for(auto* A:Actors)if(IsValid(A)){
+            TInlineComponentArray<UMeshComponent*> Components(A);
+            for(auto* P:Components)if(IsValid(P) && !P->IsEditorOnly() && !P->IsVisualizationComponent() &&
+                (P->IsA<UStaticMeshComponent>() || P->IsA<USkinnedMeshComponent>()))Parts.Add(P);
+        }
+        if(Parts.IsEmpty()){Status=TEXT("Select one or more model roots in the Outliner.");return;}
+        Preview(0);ScanTarget.Reset();
+        if(Op==EVRLBatch::Restore){
+            if(auto Image=SplitImage.Pin();Image && Actors.Contains(Image->ModelRoot())){
+                Image->Pose.Release();Image->Anim.Stop();
+                if(auto Window=SplitWindow.Pin())Window->RequestDestroyWindow();
+            }
+        }
+        FVRLBatch Job;
+        Job.Run(Parts,Op);
+        Status=Job.Summary(Op);
+    }
     void Apply(bool Test=false, bool Body=false)
     {
-        if (!OwnsMesh() || Slot>=Mesh->GetNumMaterials())
-        { Status=TEXT("Select a mesh slot first."); return; }
+        if (!OwnsMesh() || Slot<0 || Slot>=Mesh->GetNumMaterials() || GEditor->PlayWorld)
+        { Status=TEXT("Select a mesh slot in edit mode first."); return; }
         if (Current() && (!Body || IsBody())) { Status=TEXT("Already Toon. Existing edits preserved."); return; }
-        UMaterialInterface* Original=Mesh->GetMaterial(Slot);
-        if (!Original) { Status=TEXT("Empty slot. Assign the original material first."); return; }
-
-        UTexture* Image=nullptr;
-        FLinearColor Tint=FLinearColor::White;
-        for (const TCHAR* Key : {TEXT("BaseColorTexture"),TEXT("Base Color Texture"),TEXT("Albedo"),TEXT("BaseColor"),TEXT("Base Color"),TEXT("DiffuseTexture"),TEXT("Diffuse"),TEXT("MainTex"),TEXT("_MainTex")})
-        {
-            UTexture* Value=nullptr;
-            if (Original->GetTextureParameterValue(FMaterialParameterInfo(Key),Value) && Value)
-            { Image=Value; break; }
+        auto* P=Cast<UMeshComponent>(Mesh.Get());
+        auto* Original=Mesh->GetMaterial(Slot);
+        if(!P || !Original || (!Test && !Original->IsAsset())){Status=TEXT("Assign a persistent material first.");return;}
+        auto* B=FVRLBatch::Get(P);
+        auto* S=B?B->Slots.Find(Slot):nullptr;
+        if(S && (S->SlotName!=FVRLBatch::NameAt(P,Slot) || (Original!=S->Original && Original!=S->Applied))){
+            Status=TEXT("This slot has a different assignment. Existing backup preserved.");return;
         }
-        bool HasTint=false;
-        for (const TCHAR* Key : {TEXT("BaseColorFactor"),TEXT("BaseTint"),TEXT("BaseColor"),TEXT("Base Color"),TEXT("Base Color Tint"),TEXT("DiffuseColor"),TEXT("Tint"),TEXT("Color"),TEXT("_Color")})
-        {
-            FLinearColor Value;
-            if (Original->GetVectorParameterValue(FMaterialParameterInfo(Key),Value))
-            { Tint=Value; HasTint=true; break; }
+        if(S && Original==S->Original && S->Applied){
+            FScopedTransaction Tx(T(TEXT("Resume Toon material")),!Test);
+            B->Modify();FVRLBatch::Show(P,Slot,*S,false);
+            Status=TEXT("Resumed saved Toon settings. Use Apply Body Skin again to upgrade.");
+            GEditor->RedrawLevelEditingViewports();return;
         }
-        if (!Image && !HasTint)
-        { Status=TEXT("No supported base texture or tint parameter. Original material kept."); return; }
-        if (Image && (!Image->IsA<UTexture2D>() || !Image->SRGB || Image->VirtualTextureStreaming))
-        { Status=TEXT("Albedo requires a non-virtual sRGB Texture2D. Original material kept."); return; }
-        auto* Source=LoadObject<UMaterialInstanceConstant>(nullptr,Body ? TEXT("/Game/VRL/MI_VRLBodySkin.MI_VRLBodySkin") : TEXT("/Game/VRL/MI_VRLToon_Auto.MI_VRLToon_Auto"));
-        if (!Source) { Status=TEXT("Missing Toon template. Run build_toon.py."); return; }
-        UMaterialInstanceConstant* Copy=nullptr;
-        if (Test)
-        {
-            Copy=DuplicateObject<UMaterialInstanceConstant>(Source,GetTransientPackage(),MakeUniqueObjectName(GetTransientPackage(),Source->GetClass(),TEXT("VRLTest")));
-            Copy->ClearFlags(RF_Public|RF_Standalone);
-            Copy->SetFlags(RF_Transient);
-        }
-        else
-        {
-            auto& Tools=FModuleManager::LoadModuleChecked<FAssetToolsModule>("AssetTools").Get();
-            FString Package, Name;
-            Tools.CreateUniqueAssetName((Body?FString(TEXT("/Game/VRL/Instances/MI_Skin_")):FString(TEXT("/Game/VRL/Instances/MI_Toon_")))+Original->GetName(),TEXT(""),Package,Name);
-            Copy=Cast<UMaterialInstanceConstant>(Tools.DuplicateAsset(Name,TEXT("/Game/VRL/Instances"),Source));
-        }
-        if (!Copy) { Status=TEXT("Could not create the material instance."); return; }
-        if (Image) Copy->SetTextureParameterValueEditorOnly(FMaterialParameterInfo(TEXT("Albedo")),Image);
-        Copy->SetVectorParameterValueEditorOnly(FMaterialParameterInfo(TEXT("BaseTint")),Tint);
-        if (Body && Current())
-        {
-            FLinearColor Dir;
-            FMaterialParameterInfo Key(TEXT("LightWS"));
-            if (Original->GetVectorParameterValue(Key,Dir)) Copy->SetVectorParameterValueEditorOnly(Key,Dir);
-        }
-        auto& Props=Copy->BasePropertyOverrides;
-        Props.bOverride_TwoSided=true;
-        Props.TwoSided=Original->IsTwoSided();
-        Props.bOverride_BlendMode=true;
-        Props.BlendMode=Original->GetBlendMode();
-        Props.bOverride_OpacityMaskClipValue=Original->GetBlendMode()==BLEND_Masked;
-        Props.OpacityMaskClipValue=Original->GetOpacityMaskClipValue();
-        Copy->PostEditChange();
-        if (!Test) Copy->MarkPackageDirty();
+        auto* Copy=FVRLBatch::Convert(Original,Test,Body,Status);
+        if(!Copy)return;
         FScopedTransaction Tx(T(TEXT("Convert Material to VRL Toon")),!Test);
-        if (!Test) Mesh->Modify();
-        Mesh->SetMaterial(Slot,Copy);
+        auto* Old=IsToonSurface(Original)?FVRLBatch::Legacy(Original):nullptr;
+        FVRLBatch::Remember(P,Slot,Old?Old:Original,Copy,Old!=nullptr);
+        P->SetMaterial(Slot,Copy);
         GEditor->RedrawLevelEditingViewports();
-        Status=FString::Printf(TEXT("Converted %s | Albedo: %s | Tint: %s. Save All to keep changes."),
-            *Original->GetName(),Image?*Image->GetName():TEXT("white"),HasTint?TEXT("copied"):TEXT("white"));
     }
     UMeshComponent* OutlineMesh() const
     {
@@ -232,7 +350,7 @@ class SPanelTools final : public SCompoundWidget
     }
     UMaterialInstanceConstant* Edited(FName K) const
     {
-        return K==TEXT("OutlineColor") || K==TEXT("OutlineWidth") || K==TEXT("OutlineOpacity") ? Outline():Current();
+        return K==TEXT("OutlineColor") || K==TEXT("OutlineWidth") || K==TEXT("OutlineOpacity") || K==TEXT("DeformationInfluence") || K==TEXT("OutlineMinWidth") || K==TEXT("OutlineMaxWidth") ? Outline():Current();
     }
     void SetOutline(bool Enable,bool Test=false)
     {
@@ -274,12 +392,77 @@ class SPanelTools final : public SCompoundWidget
         Status=Enable?TEXT("Outline applied to this slot. Save All to keep it."):TEXT("Outline removed. Base material preserved.");
     }
 
+    UVRLDeformationOutline* Sampler()const{
+        auto* P=Cast<USkeletalMeshComponent>(Mesh.Get());
+        if(!P || !P->GetOwner())return nullptr;
+        TInlineComponentArray<UVRLDeformationOutline*> All(P->GetOwner());
+        for(auto* S:All)if(S->Target==P)return S;
+        return nullptr;
+    }
+    void SetSampling(bool Enable){
+        if(!Target.IsValid() || !GEditor || GEditor->PlayWorld){Status=TEXT("Choose a character root in edit mode.");return;}
+        FScopedTransaction Tx(T(TEXT("Configure animation-driven outlines")));
+        auto PreviousMesh=Mesh;int PreviousSlot=Slot;
+        TSet<USkeletalMeshComponent*> Done;
+        int Lines=0,Skipped=0;
+        for(auto Choice:Choices()){
+            auto* P=Cast<USkeletalMeshComponent>(Choice.Part.Get());
+            if(!P || !P->GetSkeletalMeshAsset() || !P->GetOwner() || P->IsEditorOnly() || P->IsVisualizationComponent())continue;
+            Mesh=P;Slot=Choice.Index;
+            auto* S=Sampler();
+            if(!Enable){
+                if(S && !Done.Contains(P)){S->Modify();S->bEnabled=false;S->Release();Done.Add(P);}
+                continue;
+            }
+            if(!IsToonSurface(P->GetMaterial(Slot)))continue;
+            if(!Outline())SetOutline(true);
+            auto* Line=Outline();
+            if(!Line){++Skipped;continue;}
+            if(!Done.Contains(P)){
+                if(!S){
+                    auto* Owner=P->GetOwner();Owner->Modify();
+                    S=NewObject<UVRLDeformationOutline>(Owner,NAME_None,RF_Transactional);
+                    S->Target=P;Owner->AddInstanceComponent(S);S->RegisterComponent();
+                }
+                S->Modify();S->bEnabled=true;Done.Add(P);
+            }
+            Line->Modify();
+            Line->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(TEXT("DeformationInfluence")),1.f);
+            if(FVRLPerformance::Read(Line,TEXT("OutlineWidth"))<=0)
+                Line->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(TEXT("OutlineWidth")),2.f);
+            Line->PostEditChange();++Lines;
+        }
+        Mesh=PreviousMesh;Slot=PreviousSlot;
+        Status=Enable?FString::Printf(TEXT("Sampling enabled on %d skeletal meshes / %d Toon slots. %d skipped. Check sampling status per mesh. Save All to keep changes."),Done.Num(),Lines,Skipped):
+            FString::Printf(TEXT("Sampling disabled on %d meshes. Static outlines kept."),Done.Num());
+        GEditor->RedrawLevelEditingViewports();
+    }
+    int32 FringeMode()const{return FMath::Clamp(FMath::RoundToInt(Read(TEXT("FringeBlend"),-1)),0,3);}
+    static const TCHAR* BlendName(int32 Mode){
+        static const TCHAR* Names[]={TEXT("Multiply"),TEXT("Min"),TEXT("Unified Shadow"),TEXT("Artistic Blend")};
+        return Names[Mode];
+    }
+    static const TCHAR* BlendHint(int32 Mode){
+        static const TCHAR* Hints[]={
+            TEXT("Multiply stacks the fringe tint over the finished face."),
+            TEXT("Min keeps the darker tint factor per channel, reducing double shadows."),
+            TEXT("Unified Shadow combines the masks before face coloring. The face palette or ramp sets the shadow color. Tint applies outside the face."),
+            TEXT("Overlap Protection blends from Multiply (0) to Min (1). Try 0.75 for a softer overlap.")};
+        return Hints[Mode];
+    }
+    void SetFringeMode(int32 Mode){if(IsBody())Write(TEXT("FringeBlend"),-1,float(Mode));}
+    TSharedRef<SWidget> BlendMenu(){
+        FMenuBuilder Menu(true,nullptr);
+        for(int32 I=0;I<4;++I)
+            Menu.AddMenuEntry(T(BlendName(I)),T(BlendHint(I)),FSlateIcon(),
+                FUIAction(FExecuteAction::CreateSP(this,&SPanelTools::SetFringeMode,I)));
+        return Menu.MakeWidget();
+    }
     float Read(FName Param,int32 Channel) const
     {
         float V=0;
         if (auto* MI=Edited(Param))
         {
-            if (Param==TEXT("BaseTint") && MI->GetMaterial()->GetName()==TEXT("M_VRLToon")) return 1;
             if (Channel<0)
             {
                 MI->GetScalarParameterValue(FMaterialParameterInfo(Param),V);
@@ -315,6 +498,64 @@ class SPanelTools final : public SCompoundWidget
         GEditor->RedrawLevelEditingViewports();
     }
 
+    bool CoolStyle()const{return Read(TEXT("MaterialStyle"),-1)>.5f;}
+    int32 CullModeIndex()const{
+        if(Read(TEXT("VRLFrontCull"),-1)>.5f)return 1;
+        return Current() && Current()->IsTwoSided()?0:2;
+    }
+    bool ClipsAlpha()const{
+        return Current() && Current()->GetBlendMode()==BLEND_Masked && Read(TEXT("VRLFrontCull"),-1)!=1.f;
+    }
+    bool CanMask()const{
+        auto* M=Current();
+        return M && (M->GetBlendMode()==BLEND_Opaque || M->GetBlendMode()==BLEND_Masked);
+    }
+    float AlphaCutoff()const{
+        auto* M=Current();
+        return M && (M->GetBlendMode()==BLEND_Masked || M->BasePropertyOverrides.bOverride_OpacityMaskClipValue)
+            ? M->GetOpacityMaskClipValue() : .5f;
+    }
+    void SetSurfaceFlags(int32 Cull,bool Clip,float Cutoff){
+        if(!CanMask())return;
+        auto* M=Current();
+        FScopedTransaction Tx(T(TEXT("Change Toon surface settings")));
+        M->Modify();
+        auto& P=M->BasePropertyOverrides;
+        P.bOverride_TwoSided=true;P.TwoSided=Cull!=2;
+        P.bOverride_BlendMode=true;P.BlendMode=Clip || Cull==1?BLEND_Masked:BLEND_Opaque;
+        P.bOverride_OpacityMaskClipValue=true;
+        P.OpacityMaskClipValue=FMath::Clamp(Cutoff,0.f,1.f);
+        M->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(TEXT("VRLFrontCull")),Cull==1?(Clip?2.f:1.f):0.f);
+        M->PostEditChange();GEditor->RedrawLevelEditingViewports();
+    }
+    static const TCHAR* CullLabel(int32 I){
+        static const TCHAR* Modes[]={TEXT("Off"),TEXT("Front"),TEXT("Back")};
+        return Modes[I];
+    }
+    TSharedRef<SWidget> SurfaceMenu(bool Cull){
+        FMenuBuilder Menu(true,nullptr);
+        for(int32 I=0;I<(Cull?3:2);++I){
+            Menu.AddMenuEntry(T(Cull?CullLabel(I):(I?TEXT("Cool / Warm"):TEXT("Toon"))),FText(),FSlateIcon(),
+                FUIAction(FExecuteAction::CreateSP(this,&SPanelTools::ChooseSurface,Cull,I)));
+        }
+        return Menu.MakeWidget();
+    }
+    void ChooseSurface(bool Cull,int32 I){
+        if(!Current())return;
+        if(Cull)SetSurfaceFlags(I,ClipsAlpha(),AlphaCutoff());
+        else Write(TEXT("MaterialStyle"),-1,float(I));
+    }
+    void SetBaseTexture(const FAssetData& Asset){
+        auto* M=Current();
+        if(!M)return;
+        auto* Tex=Asset.IsValid()?Cast<UTexture2D>(Asset.GetAsset()):LoadObject<UTexture2D>(nullptr,TEXT("/Engine/EngineResources/WhiteSquareTexture.WhiteSquareTexture"));
+        if(!Tex || !Tex->SRGB || Tex->VirtualTextureStreaming){
+            Status=TEXT("Choose a non-virtual sRGB Texture2D for Base texture.");return;
+        }
+        FScopedTransaction Tx(T(TEXT("Change Toon base texture")));
+        M->Modify();M->SetTextureParameterValueEditorOnly(FMaterialParameterInfo(TEXT("Albedo")),Tex);
+        M->PostEditChange();GEditor->RedrawLevelEditingViewports();Status.Empty();
+    }
     void SocketPreset()
     {
         if (!IsBody()) { Status=TEXT("Choose the Body Skin material on the head mesh.");return; }
@@ -340,6 +581,121 @@ class SPanelTools final : public SCompoundWidget
         Status=Mode?TEXT("Preview only. Hide the separate eye mesh to inspect the full shadow."):TEXT("");
     }
 
+    // Manual calibration is stored in the head frame. Markers never become runtime dependencies.
+    TWeakObjectPtr<UPrimitiveComponent> AnchorMesh;
+    TWeakObjectPtr<AActor> Markers[3];
+    FName Anchors[3];
+    void SyncAnchors(){
+        if(AnchorMesh==Mesh)return;
+        AnchorMesh=Mesh;
+        for(auto& Marker:Markers)Marker.Reset();
+        auto* Frame=FaceFrame();
+        Anchors[0]=Frame?Frame->HeadBone:FName(TEXT("Head"));
+        Anchors[1]=Frame?Frame->LeftEye:FName(TEXT("Eye_L"));
+        Anchors[2]=Frame?Frame->RightEye:FName(TEXT("Eye_R"));
+    }
+    TSharedRef<SWidget> AnchorMenu(int I){
+        SyncAnchors();
+        FMenuBuilder Menu(true,nullptr);
+        if(auto* M=Cast<USkeletalMeshComponent>(Mesh.Get())){
+            auto Names=M->GetAllSocketNames();
+            TArray<FName> Bones;M->GetBoneNames(Bones);
+            for(auto B:Bones)Names.AddUnique(B);
+            for(FName K:Names)Menu.AddMenuEntry(T(K.ToString()),FText(),FSlateIcon(),
+                FUIAction(FExecuteAction::CreateSPLambda(this,[this,I,K](){Anchors[I]=K;if(I>0)Markers[I].Reset();})));
+        }
+        return Menu.MakeWidget();
+    }
+    bool SocketCenters(USkeletalMeshComponent* M,FVector& A,FVector& B){
+        auto* Data=M->GetSkeletalMeshRenderData();
+        if(!Data || Data->LODRenderData.IsEmpty() || M->GetComponentSpaceTransforms().IsEmpty())return false;
+        auto& L=Data->LODRenderData[0];
+        auto* IB=L.MultiSizeIndexContainer.GetIndexBuffer();
+        auto* Weights=M->GetSkinWeightBuffer(0);
+        auto& UVs=L.StaticVertexBuffers.StaticMeshVertexBuffer;
+        if(!IB || !Weights || !Weights->GetDataVertexBuffer()->GetWeightData() || !UVs.GetNumTexCoords() ||
+            !UVs.GetTexCoordData() || !L.StaticVertexBuffers.PositionVertexBuffer.GetVertexData())return false;
+        TArray<FMatrix44f> Matrices;
+        TArray<FVector3f> P;
+        M->GetCurrentRefToLocalMatrices(Matrices,0);
+        if(Matrices.IsEmpty())return false;
+        USkinnedMeshComponent::ComputeSkinnedPositions(M,P,Matrices,L,*Weights);
+        TSet<int32> Used;
+        FVector Sum[2]={FVector::ZeroVector,FVector::ZeroVector};int N[2]={};
+        float Region[2][4];
+        for(int I=0;I<2;I++)for(int K=0;K<4;K++){
+            FName Key(*FString::Printf(TEXT("Socket%c%c"),I?'B':'A',TEXT("UVWH")[K]));
+            Region[I][K]=Read(Key,-1);
+        }
+        for(auto& S:L.RenderSections)if(M->GetMaterial(S.MaterialIndex)==Current()){
+            for(uint32 J=0;J<S.NumTriangles*3;J++){
+                int Id=IB->Get(S.BaseIndex+J);
+                if(Used.Contains(Id) || !P.IsValidIndex(Id) || uint32(Id)>=UVs.GetNumVertices())continue;
+                Used.Add(Id);
+                auto Q=UVs.GetVertexUV(Id,0);
+                for(int I=0;I<2;I++){
+                    auto* R=Region[I];
+                    float X=FMath::Abs(Q.X-FMath::FloorToFloat(Q.X)-R[0]),Y=FMath::Abs(Q.Y-FMath::FloorToFloat(Q.Y)-R[1]);
+                    if(X<R[2] && Y<R[3] && X*R[3]+Y*R[2]<1.54f*R[2]*R[3]){Sum[I]+=FVector(P[Id]);++N[I];}
+                }
+            }
+        }
+        if(N[0]<3 || N[1]<3)return false;
+        A=M->GetComponentTransform().TransformPosition(Sum[0]/N[0]);
+        B=M->GetComponentTransform().TransformPosition(Sum[1]/N[1]);
+        return true;
+    }
+    void ManualFace(bool UV){
+        SyncAnchors();
+        auto* M=Cast<USkeletalMeshComponent>(Mesh.Get());
+        if(!IsBody() || !M || !M->GetSkeletalMeshAsset() || GEditor->PlayWorld){Status=TEXT("Select a skeletal Body Skin slot in edit mode.");return;}
+        if(!M->DoesSocketExist(Anchors[0])){Status=TEXT("Choose a valid head bone or socket.");return;}
+        auto RootOf=[](AActor* Actor){
+            while(Actor && Actor->GetAttachParentActor())Actor=Actor->GetAttachParentActor();
+            return Actor;
+        };
+        for(int I=0;I<(UV?1:3);I++)if(auto* Marker=Markers[I].Get()){
+            if(Marker->GetWorld()!=M->GetWorld() || RootOf(Marker)!=RootOf(M->GetOwner())){
+                Status=TEXT("Attach all markers under the same scene root as the mesh.");return;
+            }
+        }
+        FVector A,B;
+        if(UV){
+            if(!SocketCenters(M,A,B)){Status=TEXT("Set both Socket UV Regions on this material. Each needs at least three LOD 0 vertices.");return;}
+        }else{
+            for(int I=1;I<=2;I++){
+                auto* Marker=Markers[I].Get();
+                if(!Marker && !M->DoesSocketExist(Anchors[I])){Status=TEXT("Select both eye bones, sockets or marker actors.");return;}
+                (I==1?A:B)=Marker?Marker->GetActorLocation():M->GetSocketLocation(Anchors[I]);
+            }
+        }
+        FVector Up=Markers[0].IsValid()?Markers[0]->GetActorUpVector():M->GetUpVector();
+        if(A.ContainsNaN() || B.ContainsNaN() || (A-B).Size()<.001 || FVector::CrossProduct((B-A).GetSafeNormal(),Up).IsNearlyZero()){
+            Status=TEXT("Use distinct eye centers and a non-parallel up reference.");return;
+        }
+        auto H=M->GetSocketTransform(Anchors[0]);
+        if(H.GetScale3D().GetAbsMin()<.00001){Status=TEXT("Invalid head scale.");return;}
+        auto* Frame=FaceFrame();
+        FScopedTransaction Tx(T(TEXT("Calibrate face from eye anchors")));
+        if(!Frame){
+            const auto& Data=M->GetCustomPrimitiveData().Data;
+            for(int I=12;I<24;I++)if(Data.IsValidIndex(I) && Data[I]!=0){Status=TEXT("Custom primitive data 12-23 is occupied.");return;}
+            auto* Owner=M->GetOwner();Owner->Modify();
+            Frame=NewObject<UVRLFaceFrame>(Owner,NAME_None,RF_Transactional);
+            Frame->Target=M;Owner->AddInstanceComponent(Frame);
+        }
+        Frame->Modify();
+        Frame->HeadBone=Anchors[0];Frame->FlipForward=false;
+        Frame->SetAnchors(A,B,Up);
+        if(!Frame->IsRegistered())Frame->RegisterComponent();
+        if(!Frame->Refresh()){Status=TEXT("Invalid head frame. Check anchors.");return;}
+        auto* MI=Current();MI->Modify();
+        MI->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(TEXT("FaceEnabled")),1);
+        MI->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(TEXT("FaceEnabled")),1.f);
+        if(Read(TEXT("FaceWeight"),-1)<=0)MI->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(TEXT("FaceWeight")),1);
+        MI->PostEditChange();GEditor->RedrawLevelEditingViewports();
+        Status=TEXT("Calibrated in head space. Check Face Coverage and Face SDF. Save All to keep the binding.");
+    }
     void BindFace()
     {
         auto* M=Cast<USkeletalMeshComponent>(Mesh.Get());
@@ -366,6 +722,7 @@ class SPanelTools final : public SCompoundWidget
         if(!Frame->Detect())
         {Status=TEXT("Set Head Bone, Left Eye and Right Eye in the actor's VRL Face Frame component, then retry.");return;}
         Current()->Modify();
+        Current()->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(TEXT("FaceEnabled")),1.f);
         Current()->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(TEXT("FaceWeight")),1.f);
         Current()->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(TEXT("VerticalInfluence")),1.f);
         Current()->PostEditChange();
@@ -400,19 +757,65 @@ class SPanelTools final : public SCompoundWidget
         GEditor->RedrawLevelEditingViewports();
         Status=Enable?TEXT("Tracking the light. Enable Realtime in the viewport."):TEXT("Using material Light XYZ.");
     }
-    void BindDynamicHair(UMeshComponent* Source)
+    TWeakObjectPtr<UVRLFaceFrame> PendingFrame;
+    TWeakObjectPtr<UMaterialInterface> PendingHair;
+    UMaterialInterface* BangsMaterial() const
+    {
+        auto* Frame=FaceFrame();
+        if(!Frame)return nullptr;
+        return PendingFrame.Get()==Frame?PendingHair.Get():Frame->HairMaterial.Get();
+    }
+    TArray<FVRLHairPart> HairMatches(UMaterialInterface* Material)const
+    {
+        TArray<FVRLHairPart> Result;
+        if(!Material || Material==Current())return Result;
+        for(auto Choice:Choices()){
+            auto* P=Cast<UMeshComponent>(Choice.Part.Get());
+            if(!P || !(P->IsA<USkeletalMeshComponent>() || P->IsA<UStaticMeshComponent>()) ||
+               P->GetMaterial(Choice.Index)!=Material || (P==Mesh.Get() && Choice.Index==Slot))continue;
+            if(Result.IsEmpty() || Result.Last().Mesh.Get()!=P)Result.AddDefaulted_GetRef().Mesh=P;
+            Result.Last().Slots.AddUnique(Choice.Index);
+        }
+        return Result;
+    }
+    TSharedRef<SWidget> HairMenu()
+    {
+        FMenuBuilder Menu(true,nullptr);
+        TSet<UMaterialInterface*> Seen;
+        for(auto Choice:Choices()){
+            auto* P=Cast<UMeshComponent>(Choice.Part.Get());
+            auto* Mat=P?P->GetMaterial(Choice.Index):nullptr;
+            if(!Mat || Mat==Current() || Seen.Contains(Mat))continue;
+            Seen.Add(Mat);
+            float On=0;
+            Mat->GetScalarParameterValue(FMaterialParameterInfo(TEXT("HairEnabled")),On);
+            FString Name=SlotText(P,Choice.Index)+(On>.5f?TEXT(" (Hair Shading)"):TEXT(""));
+            Menu.AddMenuEntry(T(Name),T(Mat->GetPathName()),FSlateIcon(),FUIAction(FExecuteAction::CreateSPLambda(this,
+                [this,Weak=TWeakObjectPtr<UMaterialInterface>(Mat)](){PendingFrame=FaceFrame();PendingHair=Weak;})));
+        }
+        return Menu.MakeWidget();
+    }
+    FString HairList()const
+    {
+        auto Parts=HairMatches(BangsMaterial());
+        if(Parts.IsEmpty())return TEXT("Choose the character root as Target model, select its face slot and choose a hair material.");
+        FString Names;
+        for(auto& P:Parts){
+            auto* M=P.Mesh.Get();
+            Names+=TEXT("\n")+M->GetOwner()->GetActorLabel()+TEXT(" / ")+M->GetName();
+            for(int32 I:P.Slots)Names+=FString::Printf(TEXT(" [%d]"),I);
+        }
+        return FString::Printf(TEXT("Source meshes (%d):"),Parts.Num())+Names;
+    }
+    void BindDynamicHair(const TArray<FVRLHairPart>& Parts)
     {
         auto* Frame=FaceFrame();
         if(!Frame || GEditor->PlayWorld || !Frame->Refresh()){
             Status=TEXT("Pin the head and calibrate Body Skin first.");return;
         }
-        if(!Source || Source==Mesh.Get() || !Source->IsRegistered()){
-            Status=TEXT("Select a separate front hair mesh in the Outliner.");return;
-        }
-        if(!AssignedBangs()){
-            BakeBangs(Source);
-            if(!AssignedBangs()) return;
-        }
+        if(!Parts.Num()){Status=TEXT("Select a bangs material first.");return;}
+        auto* Caster=LoadObject<UMaterialInterface>(nullptr,TEXT("/Game/VRL/M_VRLHairCaster.M_VRLHairCaster"));
+        if(!Caster){Status=TEXT("Missing M_VRLHairCaster. Run build_hair_caster.py.");return;}
         auto* MI=Current();
         UTexture* Input=nullptr;
         if(!MI->GetTextureParameterValue(FMaterialParameterInfo(TEXT("FringeLive")),Input)){
@@ -425,6 +828,9 @@ class SPanelTools final : public SCompoundWidget
                    Other->Target->GetMaterial(Other->HairSlot)==MI){
                     Status=TEXT("Another character uses this live material. Choose a separate Body Skin instance.");return;
                 }
+        }
+        if(!AssignedBangs() || Frame->HairParts!=Parts || Frame->HairMaterial!=BangsMaterial() || Frame->HairSlot!=Slot){
+            if(!BakeBangs(Parts))return;
         }
         FScopedTransaction Tx(T(TEXT("Bind dynamic hair shadow")));
         Frame->Modify();
@@ -445,18 +851,21 @@ class SPanelTools final : public SCompoundWidget
         MI->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(TEXT("FringeEnabled")),1);
         MI->PostEditChange();
         Frame->HairSlot=Slot;
-        Frame->HairSource=Source;
+        Frame->HairSource=Parts[0].Mesh;
+        Frame->HairParts=Parts;
+        Frame->HairMaterial=BangsMaterial();
+        Frame->CasterMaterial=Caster;
         Frame->DynamicHair=true;
         Frame->Refresh();
         Status=TEXT("Live hair bound. Save All. Enable Realtime and play the hair animation.");
     }
-    void BakeBangs(UPrimitiveComponent* Source)
+    bool BakeBangs(const TArray<FVRLHairPart>& Parts)
     {
         auto* Frame=FaceFrame();
-        if(!Frame || GEditor->PlayWorld || !Frame->Refresh()){Status=TEXT("Pin the head, choose Body Skin and calibrate from eye bones first.");return;}
-        if(!Source || Source==Mesh.Get()){Status=TEXT("Select a separate front hair mesh in the Outliner. Keep the face pinned.");return;}
+        if(!Frame || GEditor->PlayWorld || !Frame->Refresh()){Status=TEXT("Pin the head, choose Body Skin and calibrate from eye bones first.");return false;}
+        if(Parts.IsEmpty()){Status=TEXT("Choose a bangs material on the character root.");return false;}
         const auto D=Mesh->GetCustomPrimitiveData().Data;
-        if(D.Num()<24) return;
+        if(D.Num()<24) return false;
         const FVector Origin=Mesh->Bounds.Origin+FVector(D[12],D[13],D[14]);
         const FVector R(D[16],D[17],D[18]), F(D[20],D[21],D[22]);
         const FVector U=FVector::CrossProduct(F.GetSafeNormal(),R);
@@ -464,45 +873,58 @@ class SPanelTools final : public SCompoundWidget
         TArray<FColor> Pixels;
         Pixels.Init(FColor::Black,N*N);
         int Count=0;
-        auto Project=[&](FVector P){
-            FVector Q=Source->GetComponentTransform().TransformPosition(P)-Origin;
-            return FVector((.5+(Q|R)/R.SizeSquared()/3.)*N,(.5-(Q|U)/R.SizeSquared()/3.4)*N,(Q|F.GetSafeNormal())/R.Size());
-        };
-        auto Triangle=[&](FVector A,FVector B,FVector C){
-            if(FMath::Max3(A.Z,B.Z,C.Z)<-.1) return;
-            FVector E=B-A,G=C-A;
-            double Det=E.X*G.Y-E.Y*G.X;
-            if(FMath::Abs(Det)<1.e-6) return;
-            int X0=FMath::Max(0,FMath::FloorToInt(FMath::Min3(A.X,B.X,C.X)));
-            int X1=FMath::Min(N-1,FMath::CeilToInt(FMath::Max3(A.X,B.X,C.X)));
-            int Y0=FMath::Max(0,FMath::FloorToInt(FMath::Min3(A.Y,B.Y,C.Y)));
-            int Y1=FMath::Min(N-1,FMath::CeilToInt(FMath::Max3(A.Y,B.Y,C.Y)));
-            for(int Y=Y0;Y<=Y1;++Y) for(int X=X0;X<=X1;++X){
-                double I=((X+.5-A.X)*G.Y-(Y+.5-A.Y)*G.X)/Det;
-                double J=((Y+.5-A.Y)*E.X-(X+.5-A.X)*E.Y)/Det;
-                if(I>=0 && J>=0 && I+J<=1 && A.Z+I*E.Z+J*G.Z>=-.1){
-                    Pixels[Y*N+X]=FColor::White; ++Count;
+        for(const auto& Part:Parts){
+            auto* Source=Part.Mesh.Get();
+            if(!Source || !Source->IsRegistered())continue;
+            auto Project=[&](FVector P){
+                FVector Q=Source->GetComponentTransform().TransformPosition(P)-Origin;
+                return FVector((.5+(Q|R)/R.SizeSquared()/3.)*N,(.5-(Q|U)/R.SizeSquared()/3.4)*N,(Q|F.GetSafeNormal())/R.Size());
+            };
+            auto Triangle=[&](FVector A,FVector B,FVector C){
+                if(FMath::Max3(A.Z,B.Z,C.Z)<-.1) return;
+                FVector E=B-A,G=C-A;
+                double Det=E.X*G.Y-E.Y*G.X;
+                if(FMath::Abs(Det)<1.e-6) return;
+                int X0=FMath::Max(0,FMath::FloorToInt(FMath::Min3(A.X,B.X,C.X)));
+                int X1=FMath::Min(N-1,FMath::CeilToInt(FMath::Max3(A.X,B.X,C.X)));
+                int Y0=FMath::Max(0,FMath::FloorToInt(FMath::Min3(A.Y,B.Y,C.Y)));
+                int Y1=FMath::Min(N-1,FMath::CeilToInt(FMath::Max3(A.Y,B.Y,C.Y)));
+                for(int Y=Y0;Y<=Y1;++Y) for(int X=X0;X<=X1;++X){
+                    double I=((X+.5-A.X)*G.Y-(Y+.5-A.Y)*G.X)/Det;
+                    double J=((Y+.5-A.Y)*E.X-(X+.5-A.X)*E.Y)/Det;
+                    if(I>=0 && J>=0 && I+J<=1 && A.Z+I*E.Z+J*G.Z>=-.1){
+                        Pixels[Y*N+X]=FColor::White; ++Count;
+                    }
                 }
-            }
-        };
-        if(auto* Sk=Cast<USkeletalMeshComponent>(Source);Sk && Sk->GetSkeletalMeshAsset() && Sk->IsRegistered()){
-            TArray<FFinalSkinVertex> V;
-            Sk->GetCPUSkinnedVertices(V,0);
-            auto* Render=Sk->GetSkeletalMeshRenderData();
-            if(Render && Render->LODRenderData.Num()){
-                auto* IB=Render->LODRenderData[0].MultiSizeIndexContainer.GetIndexBuffer();
-                if(IB) for(int I=0;I+2<IB->Num();I+=3){
-                    int A=IB->Get(I),B=IB->Get(I+1),C=IB->Get(I+2);
-                    if(V.IsValidIndex(A)&&V.IsValidIndex(B)&&V.IsValidIndex(C))
-                        Triangle(Project(FVector(V[A].Position)),Project(FVector(V[B].Position)),Project(FVector(V[C].Position)));
+            };
+            if(auto* Sk=Cast<USkeletalMeshComponent>(Source);Sk && Sk->GetSkeletalMeshAsset() && Sk->IsRegistered()){
+                TArray<FFinalSkinVertex> V;
+                Sk->GetCPUSkinnedVertices(V,0);
+                auto* Render=Sk->GetSkeletalMeshRenderData();
+                if(Render && Render->LODRenderData.Num()){
+                    auto* IB=Render->LODRenderData[0].MultiSizeIndexContainer.GetIndexBuffer();
+                    auto& Sections=Render->LODRenderData[0].RenderSections;
+                    const auto* Info=Sk->GetSkeletalMeshAsset()->GetLODInfo(0);
+                    if(IB)for(int32 J=0;J<Sections.Num();++J){
+                        const auto& Sec=Sections[J];
+                        int32 Mat=Sec.MaterialIndex;
+                        if(Info && Info->LODMaterialMap.IsValidIndex(J) && Info->LODMaterialMap[J]!=INDEX_NONE)Mat=Info->LODMaterialMap[J];
+                        if(!Part.Slots.Contains(Mat) || Sec.bDisabled)continue;
+                        for(uint32 I=Sec.BaseIndex;I<Sec.BaseIndex+3*Sec.NumTriangles;I+=3){
+                        int A=IB->Get(I),B=IB->Get(I+1),C=IB->Get(I+2);
+                        if(V.IsValidIndex(A)&&V.IsValidIndex(B)&&V.IsValidIndex(C))
+                            Triangle(Project(FVector(V[A].Position)),Project(FVector(V[B].Position)),Project(FVector(V[C].Position)));
+                        }
+                    }
                 }
+            }else if(auto* Sm=Cast<UStaticMeshComponent>(Source);Sm && Sm->GetStaticMesh() && Sm->GetStaticMesh()->GetRenderData() && Sm->GetStaticMesh()->GetRenderData()->LODResources.Num()){
+                auto& LOD=Sm->GetStaticMesh()->GetRenderData()->LODResources[0];
+                auto P=[&](int I){return Project(FVector(LOD.VertexBuffers.PositionVertexBuffer.VertexPosition(LOD.IndexBuffer.GetIndex(I))));};
+                for(const auto& Sec:LOD.Sections)if(Part.Slots.Contains(Sec.MaterialIndex))
+                    for(uint32 I=Sec.FirstIndex;I<Sec.FirstIndex+Sec.NumTriangles*3;I+=3) Triangle(P(I),P(I+1),P(I+2));
             }
-        }else if(auto* Sm=Cast<UStaticMeshComponent>(Source);Sm && Sm->GetStaticMesh() && Sm->GetStaticMesh()->GetRenderData() && Sm->GetStaticMesh()->GetRenderData()->LODResources.Num()){
-            auto& LOD=Sm->GetStaticMesh()->GetRenderData()->LODResources[0];
-            auto P=[&](int I){return Project(FVector(LOD.VertexBuffers.PositionVertexBuffer.VertexPosition(LOD.IndexBuffer.GetIndex(I))));};
-            for(int I=0;I+2<LOD.IndexBuffer.GetNumIndices();I+=3) Triangle(P(I),P(I+1),P(I+2));
         }
-        if(!Count){Status=TEXT("Empty mask. Check the hair geometry, neutral pose and face direction.");return;}
+        if(!Count){Status=TEXT("Empty mask. Check the hair geometry, neutral pose and face direction.");return false;}
         FString Path,Name;
         FAssetToolsModule::GetModule().Get().CreateUniqueAssetName(TEXT("/Game/VRL/T_BangsMask"),TEXT(""),Path,Name);
         auto* Mask=NewObject<UTexture2D>(CreatePackage(*Path),*Name,RF_Public|RF_Standalone|RF_Transactional);
@@ -515,12 +937,21 @@ class SPanelTools final : public SCompoundWidget
         Mask->MarkPackageDirty();
         FScopedTransaction Tx(T(TEXT("Assign bangs shadow")));
         auto* MI=Current();
+        Frame->Modify();
+        Frame->DynamicHair=false;
+        Frame->Refresh();
+        Frame->HairParts=Parts;
+        Frame->HairMaterial=BangsMaterial();
+        Frame->HairSource=Parts[0].Mesh;
+        Frame->HairSlot=Slot;
+        Frame->CasterMaterial=LoadObject<UMaterialInterface>(nullptr,TEXT("/Game/VRL/M_VRLHairCaster.M_VRLHairCaster"));
         MI->Modify();
         MI->SetTextureParameterValueEditorOnly(FMaterialParameterInfo(TEXT("FringeMap")),Mask);
         MI->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(TEXT("FringeEnabled")),1);
         MI->PostEditChange();
         GEditor->RedrawLevelEditingViewports();
-        Status=TEXT("Baked ")+Source->GetOwner()->GetActorLabel()+TEXT(" to ")+Path+TEXT(". Save All to keep it.");
+        Status=FString::Printf(TEXT("Baked %d meshes to %s. Save All to keep it."),Parts.Num(),*Path);
+        return true;
     }
     UVRLFaceFrame* NormalFrame() const
     {
@@ -563,6 +994,21 @@ class SPanelTools final : public SCompoundWidget
         }
         GEditor->RedrawLevelEditingViewports();
     }
+    void ClothPreset(int32 Index)
+    {
+        auto* MI=Current();
+        if(!MI || Read(TEXT("HairEnabled"),-1)>.5f || Read(TEXT("ClothEnabled"),-1)<.5f)return;
+        static const float Fabrics[][4]={
+            {.22f,.065f,.85f,.05f}, {.32f,.68f,.36f,.96f}, {.95f,.035f,.95f,0.f}
+        };
+        if(Index<0 || Index>=UE_ARRAY_COUNT(Fabrics))return;
+        const TCHAR* Keys[]={TEXT("ClothSheen"),TEXT("ClothGloss"),TEXT("ClothRoughness"),TEXT("ClothStretch")};
+        FScopedTransaction Tx(T(TEXT("Apply fabric preset")));
+        MI->Modify();
+        for(int32 K=0;K<4;K++)MI->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(Keys[K]),Fabrics[Index][K]);
+        MI->PostEditChange();
+        GEditor->RedrawLevelEditingViewports();
+    }
     void SpecPreset(int32 Index)
     {
         auto* MI=Current();
@@ -588,13 +1034,193 @@ class SPanelTools final : public SCompoundWidget
         Status=TEXT("Specular preset applied. Mask and light source preserved.");
     }
 
-    void AssignSurfaceTexture(const FString& Sample,FName Key=TEXT("MatCapMap"))
+    void OpenRegionPicker(bool Eye){
+        auto* MI=Current();
+        if(!MI || !Mesh.IsValid() || (Eye && !IsBody())){
+            Status=Eye?TEXT("Select a Body Skin slot for socket UVs."):TEXT("Select a Toon material slot first.");return;
+        }
+        auto Canvas=SNew(SVRLRegionPicker);
+        Canvas->Init(MI,Target.Get(),Eye);
+        auto Window=SNew(SWindow).Title(T(FString(TEXT("UV Region Picker / "))+MI->GetName())).ClientSize(FVector2D(680,740));
+        auto Tools=SNew(SHorizontalBox);
+        for(int32 I=0;I<9;I++){
+            const TCHAR* Names[]={TEXT("Region A"),TEXT("Region B"),TEXT("Box"),TEXT("Island"),TEXT("Texture"),TEXT("UVs"),TEXT("Fit"),TEXT("Frame region"),TEXT("Clear")};
+            Tools->AddSlot().AutoWidth()[SNew(SButton).Text(T(Names[I]))
+                .ButtonColorAndOpacity_Lambda([Canvas,I](){return Canvas->Active(I)?FSlateColor(FLinearColor(.15f,.4f,.72f)):FSlateColor(FLinearColor::White);})
+                .OnClicked_Lambda([Canvas,I](){Canvas->Tool(I);return FReply::Handled();})];
+        }
+        Window->SetContent(SNew(SVerticalBox)
+            +SVerticalBox::Slot().AutoHeight().Padding(4)[SNew(STextBlock).Text(T(FString(Eye?TEXT("Eye Socket Lighting / "):TEXT("Hair Transparency / "))+MI->GetName()))]
+            +SVerticalBox::Slot().AutoHeight().Padding(4)[SNew(SHorizontalBox)
+                +SHorizontalBox::Slot()[SNew(SComboButton).OnGetMenuContent(Canvas,&SVRLRegionPicker::Menu)
+                    .ButtonContent()[SNew(STextBlock).Text(Canvas,&SVRLRegionPicker::FilterLabel)]]
+                +SHorizontalBox::Slot().AutoWidth()[SNew(SButton).Text(T(TEXT("Refresh"))).OnClicked_Lambda([Canvas](){Canvas->Refresh();return FReply::Handled();})]]
+            +SVerticalBox::Slot().AutoHeight().Padding(4)[Tools]
+            +SVerticalBox::Slot().AutoHeight()[SNew(STextBlock).Text(T(TEXT("Drag a box or click an island. Scroll to zoom. Right-drag to pan. Shared UVs affect all matching pixels.")))]
+            +SVerticalBox::Slot().AutoHeight()[SNew(STextBlock).Text_Lambda([Canvas](){return Canvas->Coverage();})]
+            +SVerticalBox::Slot().FillHeight(1)[Canvas]);
+        FSlateApplication::Get().AddWindow(Window);
+    }
+    UTexture2D* FaceTexture() const{
+        UTexture* Tex=nullptr;
+        if(IsBody())Current()->GetTextureParameterValue(FMaterialParameterInfo(TEXT("ProjectedSDF")),Tex);
+        return Cast<UTexture2D>(Tex);
+    }
+    void AssignFaceSDF(UTexture2D* Tex){
+        if(!IsBody()){Status=TEXT("Select a Body Skin material instance first.");return;}
+        if(!Tex)Tex=LoadObject<UTexture2D>(nullptr,TEXT("/Game/VRL/T_VRLFaceSDF.T_VRLFaceSDF"));
+        if(!Tex || Tex->SRGB || Tex->VirtualTextureStreaming || MaterialExpressionUtils::GetSamplerTypeForTexture(Tex)!=SAMPLERTYPE_LinearColor){
+            Status=TEXT("Use a linear color texture with sRGB and virtual streaming off.");return;
+        }
+        auto* MI=Current();
+        FScopedTransaction Tx(T(TEXT("Assign Face SDF")));
+        MI->Modify();
+        MI->SetTextureParameterValueEditorOnly(FMaterialParameterInfo(TEXT("ProjectedSDF")),Tex);
+        if(Read(TEXT("FaceWeight"),-1)<=0)MI->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(TEXT("FaceWeight")),1.f);
+        MI->PostEditChange();
+        GEditor->RedrawLevelEditingViewports();
+        Status=TEXT("Assigned ")+Tex->GetPathName()+TEXT(". Save All to keep changes.");
+    }
+    void GenerateFaceSDF(const FVRLFaceBoundary& Boundary){
+        if(!IsBody()){Status=TEXT("Select the head's Body Skin slot first.");return;}
+        FString Path,Name;
+        FAssetToolsModule::GetModule().Get().CreateUniqueAssetName(TEXT("/Game/VRL/FaceSDF/T_FaceSDF"),TEXT(""),Path,Name);
+        auto* Tex=NewObject<UTexture2D>(CreatePackage(*Path),*Name,RF_Public|RF_Standalone|RF_Transactional);
+        Boundary.Bake(Tex);
+        FAssetRegistryModule::AssetCreated(Tex);
+        AssignFaceSDF(Tex);
+    }
+    UTexture2D* RampTexture() const {
+        UTexture* Tex=nullptr;
+        if(auto* MI=Current();MI && Read(TEXT("RampAssigned"),-1)>.5f)
+            MI->GetTextureParameterValue(FMaterialParameterInfo(TEXT("RampMap")),Tex);
+        return Cast<UTexture2D>(Tex);
+    }
+    void AssignRamp(UTexture2D* Tex){
+        auto* MI=Current();
+        if(!MI){Status=TEXT("Select a Toon material slot first.");return;}
+        if(Tex && (!Tex->SRGB || Tex->CompressionSettings==TC_Normalmap || Tex->VirtualTextureStreaming)){
+            Status=TEXT("Use a non-virtual sRGB color texture for the ramp.");return;
+        }
+        if(Tex && Tex==RampTexture())return;
+        FScopedTransaction Tx(T(TEXT("Assign Toon ramp")));
+        MI->Modify();
+        UTexture2D* Map=Tex?Tex:LoadObject<UTexture2D>(nullptr,TEXT("/Engine/EngineResources/WhiteSquareTexture.WhiteSquareTexture"));
+        MI->SetTextureParameterValueEditorOnly(FMaterialParameterInfo(TEXT("RampMap")),Map);
+        MI->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(TEXT("RampAssigned")),Tex?1.f:0.f);
+        MI->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(TEXT("RampStrength")),Tex?1.f:0.f);
+        MI->PostEditChange();
+        GEditor->RedrawLevelEditingViewports();
+        Status=Tex?TEXT("Ramp assigned. Save All to keep the material assignment."):TEXT("Ramp cleared.");
+    }
+    UTexture2D* NewRamp(bool Copy){
+        if(!Current()){Status=TEXT("Select a Toon material slot first.");return nullptr;}
+        auto* Source=Copy?SVRLRampStrip::OwnerOf(RampTexture()):nullptr;
+        if(Copy && !Source)return nullptr;
+        FString Path,Name;
+        FAssetToolsModule::GetModule().Get().CreateUniqueAssetName(TEXT("/Game/VRL/Ramps/T_ToonRamp"),TEXT(""),Path,Name);
+        auto* Tex=NewObject<UTexture2D>(CreatePackage(*Path),*Name,RF_Public|RF_Standalone|RF_Transactional);
+        auto* R=NewObject<UVRLToonRamp>(Tex,NAME_None,RF_Transactional);
+        Tex->AddAssetUserData(R);
+        R->Init(Source);
+        FAssetRegistryModule::AssetCreated(Tex);
+        AssignRamp(Tex);
+        Status=TEXT("Created ")+Path+TEXT(". Save All to keep the ramp and material.");
+        return Tex;
+    }
+    void SaveRamp(){
+        if(auto* Tex=RampTexture();SVRLRampStrip::OwnerOf(Tex)){
+            TArray<UPackage*> Packages={Tex->GetOutermost()};
+            Status=UEditorLoadingAndSavingUtils::SavePackages(Packages,false)?TEXT("Saved ramp. Save All to keep material changes."):TEXT("Could not save ramp. See Output Log.");
+        }
+    }
+    void CreateArtMask(FName Key){
+        auto* MI=Current();
+        if(!MI){Status=TEXT("Choose a Toon slot first.");return;}
+        const bool Paint=Key==TEXT("PaintMap");
+        const uint8 Value=Paint && Read(TEXT("PaintMode"),-1)>1.5f ? 128:255;
+        constexpr int32 N=1024;
+        TArray<FColor> Pixels;
+        Pixels.Init(FColor(Value,Value,Value,255),N*N);
+        TArray64<uint8> Bytes;
+        FImageUtils::PNGCompressImageArray(N,N,MakeArrayView(Pixels),Bytes);
+        const FString Folder=FPaths::ConvertRelativePathToFull(FPaths::ProjectDir()/TEXT("SourceArt/VRL"));
+        IFileManager::Get().MakeDirectory(*Folder,true);
+        const FString Stem=Paint?TEXT("T_ShadowMask"):Key==TEXT("SkinMask")?TEXT("T_SkinMask"):TEXT("T_NormalEditMask");
+        FString Path,Name,File;
+        for(int32 I=0;I<10000;++I){
+            const FString Suffix=I?FString::Printf(TEXT("_%d"),I):FString();
+            FAssetToolsModule::GetModule().Get().CreateUniqueAssetName(TEXT("/Game/VRL/Masks/")+Stem,Suffix,Path,Name);
+            File=Folder/(Name+TEXT(".png"));
+            if(!IFileManager::Get().FileExists(*File)) break;
+        }
+        if(Bytes.IsEmpty() || !FFileHelper::SaveArrayToFile(Bytes,*File,&IFileManager::Get(),FILEWRITE_NoReplaceExisting)){
+            Status=TEXT("Could not create the PNG in SourceArt/VRL.");return;
+        }
+        auto* Mask=NewObject<UTexture2D>(CreatePackage(*Path),*Name,RF_Public|RF_Standalone|RF_Transactional);
+        Mask->Source.Init(N,N,1,1,TSF_BGRA8,reinterpret_cast<uint8*>(Pixels.GetData()));
+        Mask->SRGB=false;
+        Mask->CompressionSettings=TC_VectorDisplacementmap;
+        Mask->AddressX=Mask->AddressY=TA_Wrap;
+        if(!Mask->AssetImportData) Mask->AssetImportData=NewObject<UAssetImportData>(Mask);
+        Mask->AssetImportData->Update(File);
+        Mask->PostEditChange();
+        FAssetRegistryModule::AssetCreated(Mask);
+        Mask->MarkPackageDirty();
+        FScopedTransaction Tx(T(TEXT("Assign linear mask")));
+        MI->Modify();
+        MI->SetTextureParameterValueEditorOnly(FMaterialParameterInfo(Key),Mask);
+        MI->PostEditChange();
+        GEditor->RedrawLevelEditingViewports();
+        Status=TEXT("Created ")+File+TEXT(". Paint the PNG and reimport the texture. Save All to keep changes.");
+    }
+
+    void FitNormals(UPrimitiveComponent* Part){
+        auto* MI=Current();
+        if(!MI || !IsValid(Part))return;
+        const auto Bounds=Part->CalcBounds(FTransform::Identity);
+        if(Bounds.BoxExtent.IsNearlyZero()){Status=TEXT("Mesh bounds are empty.");return;}
+        const auto Center=Bounds.Origin;
+        const auto Radius=Bounds.BoxExtent.ComponentMax(FVector(.01));
+        FScopedTransaction Tx(T(TEXT("Fit shading normals to mesh")));
+        MI->Modify();
+        MI->SetVectorParameterValueEditorOnly(FMaterialParameterInfo(TEXT("EditCenter")),FLinearColor(Center.X,Center.Y,Center.Z,1));
+        MI->SetVectorParameterValueEditorOnly(FMaterialParameterInfo(TEXT("EditRadii")),FLinearColor(Radius.X,Radius.Y,Radius.Z,1));
+        MI->PostEditChange();
+        GEditor->RedrawLevelEditingViewports();
+        Status=TEXT("Fitted to ")+Part->GetOwner()->GetActorLabel()+TEXT(" in local centimeters.");
+    }
+
+    TSharedRef<SWidget> NormalFitMenu(){
+        FMenuBuilder Menu(true,nullptr);
+        TArray<AActor*> Actors;
+        if(Target.IsValid()){
+            Target->GetAttachedActors(Actors,true,true);
+            Actors.Insert(Target.Get(),0);
+        }
+        auto* MI=Current();
+        for(auto* A:Actors){
+            if(!MI || !IsValid(A))continue;
+            TInlineComponentArray<UMeshComponent*> Parts(A);
+            for(auto* Part:Parts){
+                if(!Part || !Part->GetMaterials().Contains(MI))continue;
+                TWeakObjectPtr<UPrimitiveComponent> Ref=Part;
+                Menu.AddMenuEntry(T(A->GetActorLabel()+TEXT(" / ")+Part->GetName()),FText::GetEmpty(),FSlateIcon(),
+                    FUIAction(FExecuteAction::CreateSP(this,&SPanelTools::FitFromMenu,Ref)));
+            }
+        }
+        return Menu.MakeWidget();
+    }
+    void FitFromMenu(TWeakObjectPtr<UPrimitiveComponent> Ref){FitNormals(Ref.Get());}
+
+    void AssignSurfaceTexture(const FString& Sample,FName Key=TEXT("MatCapMap"),UTexture2D* Picked=nullptr)
     {
         auto* MI=Current();
         if(!MI){Status=TEXT("Choose a Toon material slot first.");return;}
         UTexture2D* Tex=nullptr;
         const bool Mask=Key!=TEXT("MatCapMap");
-        if(!Sample.IsEmpty()){
+        if(Picked) Tex=Picked;
+        else if(!Sample.IsEmpty()){
             const FString Name=Mask?TEXT("T_HairWhite"):FString(TEXT("T_MatCap"))+Sample;
             Tex=LoadObject<UTexture2D>(nullptr,*(TEXT("/Game/VRL/")+Name+TEXT(".")+Name));
         }else{
@@ -603,12 +1229,13 @@ class SPanelTools final : public SCompoundWidget
             if(Assets.Num()==1) Tex=Cast<UTexture2D>(Assets[0].GetAsset());
         }
         if(!Tex){Status=Sample.IsEmpty()?TEXT("Select one Texture2D in the Content Browser."):TEXT("Run the MatCap material upgrade to install presets.");return;}
-        if(Tex->CompressionSettings==TC_Normalmap || (Mask && Tex->SRGB)){
+        if(Tex->CompressionSettings==TC_Normalmap || (Mask && Key!=TEXT("GlowMap") && Tex->SRGB)){
             Status=TEXT("Use a color texture for MatCap or a linear mask with sRGB off.");return;
         }
         FScopedTransaction Tx(T(TEXT("Assign Toon texture")));
         MI->Modify();
         MI->SetTextureParameterValueEditorOnly(FMaterialParameterInfo(Key),Tex);
+        if(Key==TEXT("FeatureMask")) MI->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(TEXT("FeatureMaskSet")),Sample.IsEmpty()?1.f:0.f);
         if(!Mask) MI->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(TEXT("MatCapEnabled")),1.f);
         MI->PostEditChange();
         GEditor->RedrawLevelEditingViewports();
@@ -672,14 +1299,65 @@ class SPanelTools final : public SCompoundWidget
 
 public:
     int32 Page=0, Debug=0;
+    TWeakObjectPtr<AActor> ScanTarget;
     bool Pinned=false, Favorites=false;
     FString Query;
     TSharedPtr<SSearchBox> Search;
     TSharedPtr<SScrollBox> Scroll;
     TWeakObjectPtr<UPrimitiveComponent> DebugMesh;
     float Previous=0;
+    struct FDebugChoice { const TCHAR* Name; const TCHAR* Hint; };
+    inline static constexpr FDebugChoice Views[]={
+        {TEXT("Final"),TEXT("Preview all VRL Toon surfaces in the editor and Play in Editor without editing materials.")},
+        {TEXT("Base Color"),TEXT("Base texture multiplied by its tint, before lighting and color simplification.")},
+        {TEXT("World Normal"),TEXT("Edited world normals mapped to RGB. Look for abrupt color changes along seams.")},
+        {TEXT("Shadow"),TEXT("Main light band after painted and face adjustments. White is lit. Black is shadow.")},
+        {TEXT("Face SDF"),TEXT("Directional face lighting inside the SDF mask. Rotate the main light. Inactive areas are black.")},
+        {TEXT("Specular"),TEXT("Stylized specular, hair highlights and cloth reflection. Black means no contribution.")},
+        {TEXT("Rim Light"),TEXT("Material and lighting controller rim before compositing. Screen space rim is paused.")},
+        {TEXT("UV Checker"),TEXT("Check the tiled base UVs. Stretched squares indicate distortion.")},
+        {TEXT("Emission"),TEXT("Surface emission before bloom. Non-emissive areas are black.")},
+        {TEXT("Hair Shadow"),TEXT("White shows stronger bangs shadow before socket lighting. Check binding and light direction.")},
+        {TEXT("Shadow Mask"),TEXT("Applied paint adjustment. Gray is neutral, black darkens and white lightens.")},
+        {TEXT("Shadow Overlap"),TEXT("Red shows Face SDF shadow, green shows bangs and yellow shows overlap. Brighter channels indicate stronger masks.")}
+    };
+    int32 ViewIndex=0, CheckerTiles=16;
+    TWeakObjectPtr<UMaterialParameterCollection> DebugCollection;
+    FTSTicker::FDelegateHandle ViewTicker;
+    bool SyncView(float){
+        if(!GEngine || !DebugCollection.IsValid()) return true;
+        for(const auto& Context:GEngine->GetWorldContexts()){
+            UWorld* World=Context.World();
+            if(!IsValid(World) || !World->IsInitialized() || (Context.WorldType!=EWorldType::Editor && Context.WorldType!=EWorldType::PIE))continue;
+            if(auto* Instance=World->GetParameterCollectionInstance(DebugCollection.Get())){
+                const FLinearColor Requested(ViewIndex,ViewIndex?CheckerTiles:16,0,0);
+                FLinearColor Current;
+                if(Instance->GetVectorParameterValue(TEXT("VRLDebugSettings"),Current) && Current!=Requested)
+                    Instance->SetVectorParameterValue(TEXT("VRLDebugSettings"),Requested);
+            }
+            for(TActorIterator<AVRLInnerOutline> It(World);It;++It) It->SetDebugPaused(ViewIndex!=0);
+        }
+        return true;
+    }
+    void SetGlobalDebug(int32 Index){
+        if(DebugMesh.IsValid()) Preview(0);
+        if(!DebugCollection.IsValid()) DebugCollection=LoadObject<UMaterialParameterCollection>(nullptr,TEXT("/Game/VRL/MPC_VRLDebug.MPC_VRLDebug"));
+        if(!DebugCollection.IsValid()){ Status=TEXT("Missing MPC_VRLDebug. Rebuild the Toon masters.");return; }
+        ViewIndex=Index;
+        SyncView(0);
+        if(!Index && ViewTicker.IsValid()){FTSTicker::GetCoreTicker().RemoveTicker(ViewTicker);ViewTicker.Reset();}
+        if(Index && !ViewTicker.IsValid())ViewTicker=FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateSP(this,&SPanelTools::SyncView),.2f);
+        if(GEditor)GEditor->RedrawLevelEditingViewports();
+    }
+    TSharedRef<SWidget> ViewMenu(){
+        FMenuBuilder Menu(true,nullptr);
+        for(int32 I=0;I<UE_ARRAY_COUNT(Views);++I)
+            Menu.AddMenuEntry(T(Views[I].Name),T(Views[I].Hint),FSlateIcon(),FUIAction(FExecuteAction::CreateSP(this,&SPanelTools::SetGlobalDebug,I)));
+        return Menu.MakeWidget();
+    }
     void Preview(int32 Mode)
     {
+        if(Mode && ViewIndex) SetGlobalDebug(0);
         if (DebugMesh.IsValid()) DebugMesh->SetCustomPrimitiveDataFloat(31,Previous);
         DebugMesh.Reset();
         Debug=0;
@@ -742,6 +1420,8 @@ public:
         GConfig->GetBool(TEXT("VRLFavorites"),*Name,Value,GEditorPerProjectIni);
         return Value;
     }
+#include "PresetPanel.inl"
+#include "PerformancePanel.inl"
     void Style(bool Save)
     {
         auto* MI=Current();
@@ -770,10 +1450,13 @@ public:
         Status=Save?TEXT("Saved one local skin preset."):TEXT("Applied saved skin parameters.");
     }
 public:
-    virtual ~SPanelTools(){ if(DebugMesh.IsValid()) Preview(0); }
+    virtual ~SPanelTools(){ if(ViewIndex) SetGlobalDebug(0); if(DebugMesh.IsValid()) Preview(0); }
     virtual void Tick(const FGeometry& Geometry,const double Now,const float Delta) override
     {
         SCompoundWidget::Tick(Geometry,Now,Delta);
+        if(MappingBox && (Page==6 || Favorites || !Query.IsEmpty()) && Now>=NextStyles && GEditor && !GEditor->PlayWorld){NextStyles=Now+.4;SyncStyles();}
+        if(Page==3 || Favorites || !Query.IsEmpty())BindLighting();
+        if(EdgeDetails && Page==4 && GEditor && !GEditor->PlayWorld)BindEdges();
         if (!GEditor || GEditor->PlayWorld || Pinned || Drag || !GEditor->GetSelectedActors()) return;
         auto* A=GEditor->GetSelectedActors()->GetTop<AActor>();
         if(A!=Target.Get())
@@ -791,6 +1474,10 @@ public:
         auto Sections=SNew(SVerticalBox);
         ChildSlot.Padding(8)[SNew(SVerticalBox)
             +SVerticalBox::Slot().AutoHeight()[Header]
+            +SVerticalBox::Slot().AutoHeight().Padding(2)[SNew(SHorizontalBox)
+                .Visibility_Lambda([this](){return ViewIndex?EVisibility::Visible:EVisibility::Collapsed;})
+                +SHorizontalBox::Slot()[SNew(STextBlock).Text_Lambda([this](){return T(FString(TEXT("Debug - "))+Views[ViewIndex].Name);})]
+                +SHorizontalBox::Slot().AutoWidth()[SNew(SButton).Text(T(TEXT("Return to Final"))).OnClicked_Lambda([this](){SetGlobalDebug(0);return FReply::Handled();})]]
             +SVerticalBox::Slot().FillHeight(1)[SAssignNew(Scroll,SScrollBox)+SScrollBox::Slot()[Sections]]];
         Header->AddSlot().AutoHeight().Padding(2)[SNew(STextBlock).Text(T(TEXT("VRL Stylized Model"))).Font(FCoreStyle::GetDefaultFontStyle("Bold",13))];
         Header->AddSlot().AutoHeight().Padding(2)[SNew(STextBlock).Text_Lambda([this](){
@@ -846,15 +1533,17 @@ public:
 
         auto Field=[this,&Box](const TCHAR* Label,FName Param,float Min,float Max,int32 Channel=-1,bool SkinOnly=false)
         {
+            const bool Highlight=Param==TEXT("SpecularStrength") || Param==TEXT("SpecularPower");
             Box->AddSlot().AutoHeight().Padding(2,3)
             [SNew(SHorizontalBox)
-                +SHorizontalBox::Slot().VAlign(VAlign_Center)[SNew(STextBlock).Text_Lambda([this,Param,Title=T(Label)](){
-                    return Param==TEXT("Softness") && IsBody() ? T(TEXT("Body Shadow Softness")) : Title;
+                .Visibility_Lambda([this,Highlight](){return Highlight && (Read(TEXT("HairEnabled"),-1)>.5f || Read(TEXT("StylizedSpecular"),-1)>.5f) ? EVisibility::Collapsed : EVisibility::Visible;})
+                +SHorizontalBox::Slot().VAlign(VAlign_Center)[SNew(STextBlock).Text_Lambda([Title=T(Label)](){
+                    return Title;
                 })]
                 +SHorizontalBox::Slot()[SNew(SSpinBox<float>).MinValue(Min).MaxValue_Lambda([this,Param,Max]()->TOptional<float>{
                     return Param==TEXT("Softness") && IsBody() ? .5f : Max;
                 }).Delta(Param==TEXT("ShadowSteps")?1.f:(Param==TEXT("SocketAngle") || Param==TEXT("MatCapRotation"))?.5f:.005f)
-                    .IsEnabled_Lambda([this,Param,SkinOnly](){auto* MI=Edited(Param); return MI && (!SkinOnly || IsBody()) && (Param!=TEXT("BaseTint") || MI->GetMaterial()->GetName()!=TEXT("M_VRLToon"));})
+                    .IsEnabled_Lambda([this,Param,SkinOnly](){auto* MI=Edited(Param); return MI && (!SkinOnly || IsBody());})
                     .Value_Lambda([this,Param,Channel](){return Read(Param,Channel);})
                     .OnBeginSliderMovement_Lambda([this](){
                         Drag=MakeUnique<FScopedTransaction>(T(TEXT("Adjust VRL Toon")));
@@ -875,7 +1564,9 @@ public:
                 return Value;
             };
             Box->AddSlot().AutoHeight().Padding(2,3)[SNew(SHorizontalBox)
-                +SHorizontalBox::Slot().VAlign(VAlign_Center)[SNew(STextBlock).Text(T(Label))]
+                +SHorizontalBox::Slot().VAlign(VAlign_Center)[SNew(STextBlock).Text_Lambda([this,Key,Title=T(Label)](){
+                    return Key==TEXT("FringeTint") && FringeMode()==2?T(TEXT("Fallback Tint")):Title;
+                })]
                 +SHorizontalBox::Slot()[SNew(SButton).ContentPadding(1)
                     .IsEnabled_Lambda([this,Key](){auto* MI=Edited(Key);FLinearColor C=FLinearColor::White;return MI && MI->GetVectorParameterValue(FMaterialParameterInfo(Key),C);})
                     .OnClicked_Lambda([this,Key,Color](){
@@ -883,7 +1574,7 @@ public:
                         const float Alpha=Color().A;
                         FColorPickerArgs Args(Color(),FOnLinearColorValueChanged::CreateLambda([MI,Key,Alpha](FLinearColor C){
                             if(!MI.IsValid()) return;
-                            C.A=Alpha;
+                            if(Key!=TEXT("BaseTint"))C.A=Alpha;
                             FScopedTransaction Tx(T(TEXT("Change Toon Color")));
                             MI->Modify();
                             MI->SetVectorParameterValueEditorOnly(FMaterialParameterInfo(Key),C);
@@ -891,25 +1582,147 @@ public:
                             GEditor->RedrawLevelEditingViewports();
                         }));
                         Args.ParentWidget=AsShared();
+                        Args.bUseAlpha=Key==TEXT("BaseTint");
                         Args.bOnlyRefreshOnOk=true;
                         OpenColorPicker(Args);
                         return FReply::Handled();
                     })[SNew(SColorBlock).Color_Lambda(Color).Size(FVector2D(80,16))]]];
         };
 
-        Section(0,TEXT("Model Compatibility Checker"),TEXT("mesh slots scan"));
-        Button(TEXT("Check selected model"),[this](){
-            auto Items=Choices();int32 Missing=0;
-            for(auto Item:Items) if(!Item.Part->GetMaterial(Item.Index)) ++Missing;
-            Status=FString::Printf(TEXT("%d mesh slots | %d empty slots"),Items.Num(),Missing);
+        Section(0,TEXT("Model Compatibility Checker"),TEXT("mesh slots scan UV overlap bones skeleton materials normals tangents"));
+        Help(TEXT("Scan the selected root and its attached meshes. Results use LOD 0 render data. UV sampling checks repeated UV0 per material, before any custom shader transforms."));
+        auto DeepScan=SNew(SCheckBox).IsChecked(ECheckBoxState::Checked)[SNew(STextBlock).Text(T(TEXT("Sample UV overlap")))];
+        Box->AddSlot().AutoHeight().Padding(2)[DeepScan];
+        auto Results=SNew(SVerticalBox).Visibility_Lambda([this](){return ScanTarget.IsValid() && Target.Get()==ScanTarget.Get()?EVisibility::Visible:EVisibility::Collapsed;});
+        Button(TEXT("Scan Current Model"),[this,DeepScan,Results](){
+            Results->ClearChildren();ScanTarget=Target;
+            if(!Target.IsValid()){Status=TEXT("Select the character root in the Outliner first.");return;}
+            TArray<AActor*> Actors;
+            Target->GetAttachedActors(Actors,true,true);Actors.Insert(Target.Get(),0);
+            FVRLModelScan Report;
+            bool Deep=DeepScan->IsChecked();
+            Report.Run(Actors,Deep);
+            Status=TEXT("Scan complete. Scan again after edits.");
+            auto Summary=FString::Printf(TEXT("%s  /  %d meshes, %d slots, %d materials\n%d errors   %d warnings   %d notes   |   UV sampling %s"),
+                *Target->GetActorLabel(),Report.Meshes,Report.Slots,Report.Materials,Report.Counts[0],Report.Counts[1],Report.Counts[2],Deep?TEXT("on"):TEXT("off"));
+            Results->AddSlot().AutoHeight().Padding(2,5)[SNew(STextBlock).AutoWrapText(true).Text(T(Summary))];
+            for(auto& N:Report.Notes){
+                auto* Part=N.Part.Get();
+                FString Title=N.Level==FVRLModelScan::Error?TEXT("Error"):N.Level==FVRLModelScan::Warning?TEXT("Warning"):TEXT("Info");
+                if(Part && Part->GetOwner())Title+=TEXT(" / ")+Part->GetOwner()->GetActorLabel()+TEXT(" / ")+Part->GetName();
+                if(N.Slot>=0)Title+=FString::Printf(TEXT(" [%d]"),N.Slot);
+                auto Row=SNew(SHorizontalBox);
+                Results->AddSlot().AutoHeight().Padding(2,4)[Row];
+                Row->AddSlot().FillWidth(1).Padding(0,0,6,0)[SNew(SVerticalBox)
+                    +SVerticalBox::Slot().AutoHeight()[SNew(STextBlock).AutoWrapText(true).Text(T(Title))
+                    .ColorAndOpacity(N.Level==FVRLModelScan::Error?FLinearColor(1,.22f,.16f):N.Level==FVRLModelScan::Warning?FLinearColor(1,.65f,.14f):FLinearColor(.43f,.76f,1))]
+                    +SVerticalBox::Slot().AutoHeight()[SNew(STextBlock).AutoWrapText(true).Text(T(N.Message))]];
+                if(Part)Row->AddSlot().AutoWidth().VAlign(VAlign_Center)[SNew(SButton).Text(T(TEXT("Ping")))
+                    .ToolTipText(T(TEXT("Pin this root, select the mesh actor and show its material slot.")))
+                    .OnClicked_Lambda([this,Weak=N.Part,Index=N.Slot](){
+                        auto* P=Weak.Get();
+                        if(!P || !Target.IsValid() || !P->GetOwner() || (P->GetOwner()!=Target.Get() && !P->GetOwner()->IsAttachedTo(Target.Get()))){
+                            Status=TEXT("Mesh changed. Scan again.");return FReply::Handled();
+                        }
+                        Preview(0);Pinned=true;Mesh=P;Slot=Index>=0 && Index<P->GetNumMaterials()?Index:0;
+                        GEditor->SelectNone(false,true,false);
+                        GEditor->SelectActor(P->GetOwner(),true,true);
+                        Status=TEXT("Root pinned. ")+SlotText(P,Slot);
+                        return FReply::Handled();})];
+            }
         });
-        Section(0,TEXT("Apply Toon"),TEXT("convert original body"));
-        Help(TEXT("Choose a slot above. Apply Body Skin for Artistic Skin and debug views. Each conversion creates a new instance."));
+        Box->AddSlot().AutoHeight()[Results];
+        Section(0,TEXT("Apply Toon"),TEXT("model setup batch convert original restore comparison cool warm body"));
+        Help(TEXT("A pinned root includes its attached meshes. Unpin to use all selected Outliner roots. Opaque and masked slots share one new instance per source. Transparent, empty and unsupported slots stay unchanged."));
+        Button(TEXT("Apply Toon to selected models"),[this](){Batch(EVRLBatch::Apply);});
+        Help(TEXT("Compare model (keep settings). Toon and Cool / Warm also convert eligible new slots. Style changes affect shared instances."));
+        auto CompareRow=SNew(SHorizontalBox);
+        Box->AddSlot().AutoHeight()[CompareRow];
+        for(auto Mode:{EVRLBatch::Original,EVRLBatch::Toon,EVRLBatch::Cool}){
+            CompareRow->AddSlot().Padding(1)[SNew(SButton).HAlign(HAlign_Center)
+                .Text(T(Mode==EVRLBatch::Original?TEXT("Original"):Mode==EVRLBatch::Toon?TEXT("Toon"):TEXT("Cool / Warm")))
+                .OnClicked_Lambda([this,Mode](){Batch(Mode);return FReply::Handled();})];
+        }
+        Help(TEXT("Switch to Toon or Cool / Warm before opening the split. The split uses the displayed root."));
+        Button(TEXT("Open Before / After"),[this](){if(Target.IsValid())OpenSplit(Target.Get());else Status=TEXT("Select a character root first.");});
+        Help(TEXT("Drag the divider to compare saved originals with live Toon. Older slots use mesh defaults. Reopen to change the target."));
+        Button(TEXT("Restore originals and end comparison"),[this](){Batch(EVRLBatch::Restore);});
+        Help(TEXT("Restore ends comparison for backed-up slots. Generated assets are retained. Older slots require a recorded source. Save All to keep the scene and materials."));
+        Help(TEXT("Older Toon slots only: if the original is unknown, you can explicitly record mesh defaults as the baseline. This cannot recover earlier custom overrides. Existing backups stay intact."));
+        Button(TEXT("Use mesh defaults as originals for older slots"),[this](){Batch(EVRLBatch::Adopt);});
+        Help(TEXT("Single slot / Apply Body Skin to the face for socket and face shading."));
         Button(TEXT("Apply Toon to This Slot"),[this](){Apply();if(Current()) Navigate(1);});
         Button(TEXT("Apply Body Skin to This Slot"),[this](){Apply(false,true);if(IsBody()) Navigate(1);});
-        Section(1,TEXT("Base Shading"),TEXT("base color tint"));
+        auto BrowOptions=[this,&Box](FName Key,const TCHAR* Title,TArray<FString> Options){
+            Box->AddSlot().AutoHeight()[SNew(STextBlock).Text(T(Title))];
+            auto Row=SNew(SHorizontalBox);
+            Box->AddSlot().AutoHeight()[Row];
+            for(int32 I=0;I<Options.Num();I++){
+                Row->AddSlot().FillWidth(1)[SNew(SButton).Text(T(Options[I]))
+                    .IsEnabled_Lambda([this](){return Current()!=nullptr;})
+                    .ButtonColorAndOpacity_Lambda([this,Key,I](){return FMath::RoundToInt(Read(Key,-1))==I?FSlateColor(FLinearColor(.15f,.4f,.72f)):FSlateColor(FLinearColor::White);})
+                    .OnClicked_Lambda([this,Key,I](){Write(Key,-1,I);if(Inner.IsValid() && Key==TEXT("BrowRole"))Inner->Refresh();return FReply::Handled();})];
+            }
+        };
+        Section(1,TEXT("Material Preview"),TEXT("final shadow mask edited normals normal mask"));
+        BrowOptions(TEXT("ArtPreview"),TEXT("Material Preview"),{TEXT("Final"),TEXT("Shadow Mask"),TEXT("Edited Normals"),TEXT("Normal Mask")});
+        Box->AddSlot().AutoHeight()[SNew(STextBlock).AutoWrapText(true).Text(T(TEXT("Preview is active on this material. Return to Final before saving or switching materials.")))
+            .Visibility_Lambda([this](){return Read(TEXT("ArtPreview"),-1)>.5f?EVisibility::Visible:EVisibility::Collapsed;})];
+        Section(1,TEXT("Base Shading"),TEXT("base texture color tint cool warm saturation lighting culling alpha clipping simplification steps"));
         Help(TEXT("Edits affect the displayed material instance. Ctrl+Z undoes changes."));
-        Swatch(TEXT("Base Color"),TEXT("BaseTint"));
+        Box->AddSlot().AutoHeight().Padding(2,3)[SNew(SHorizontalBox)
+            +SHorizontalBox::Slot().VAlign(VAlign_Center)[SNew(STextBlock).Text(T(TEXT("Base texture")))]
+            +SHorizontalBox::Slot()[SNew(SObjectPropertyEntryBox).AllowedClass(UTexture2D::StaticClass())
+                .ObjectPath_Lambda([this](){UTexture* Tex=nullptr;
+                    if(auto* M=Current())M->GetTextureParameterValue(FMaterialParameterInfo(TEXT("Albedo")),Tex);
+                    return Tex?Tex->GetPathName():FString();})
+                .OnObjectChanged(this,&SPanelTools::SetBaseTexture)]];
+        Swatch(TEXT("Base color"),TEXT("BaseTint"));
+        Swatch(TEXT("Final shadow tint"),TEXT("DarkGrade"));
+        Swatch(TEXT("Final light tint"),TEXT("LightGrade"));
+        Box->AddSlot().AutoHeight()[SNew(STextBlock).AutoWrapText(true)
+            .Visibility_Lambda([this](){return !CoolStyle() && Read(TEXT("RampStrength"),-1)>=.999f?EVisibility::Visible:EVisibility::Collapsed;})
+            .Text(T(TEXT("The ramp controls the main light palette. Edit the gradient or adjust the final tints above. White preserves the original color.")))];
+        Box->AddSlot().AutoHeight().Padding(2,3)[SNew(SHorizontalBox)
+            +SHorizontalBox::Slot()[SNew(STextBlock).Text(T(TEXT("Material style")))]
+            +SHorizontalBox::Slot()[SNew(SComboButton).OnGetMenuContent(this,&SPanelTools::SurfaceMenu,false)
+                .ButtonContent()[SNew(STextBlock).Text_Lambda([this](){return T(CoolStyle()?TEXT("Cool / Warm"):TEXT("Toon"));})]]];
+        {
+            auto Parent=Box;
+            Box=SNew(SVerticalBox).Visibility_Lambda([this](){return CoolStyle()?EVisibility::Visible:EVisibility::Collapsed;});
+            Parent->AddSlot().AutoHeight()[Box];
+            Swatch(TEXT("Cool color (shadows)"),TEXT("CoolColor"));
+            Swatch(TEXT("Warm color (light)"),TEXT("WarmColor"));
+            Help(TEXT("Cool / Warm replaces the Toon ramp. Switch back to Toon to use the saved gradient."));
+            Box=Parent;
+        }
+        Box->AddSlot().AutoHeight()[SNew(STextBlock).Font(FCoreStyle::GetDefaultFontStyle("Bold",10)).Text(T(TEXT("Lighting")))];
+        Field(TEXT("Environment fill"),TEXT("AmbientStrength"),0,2);
+        Field(TEXT("Highlight strength"),TEXT("SpecularStrength"),0,2);
+        Field(TEXT("Highlight tightness"),TEXT("SpecularPower"),4,128);
+        Field(TEXT("Cel shading strength"),TEXT("CelStrength"),0,1);
+        Field(TEXT("Texture simplification"),TEXT("TextureSimplify"),0,1);
+        Box->AddSlot().AutoHeight().Padding(2,3)[SNew(SHorizontalBox)
+            +SHorizontalBox::Slot()[SNew(STextBlock).Text(T(TEXT("Color steps")))]
+            +SHorizontalBox::Slot()[SNew(SSpinBox<int32>).MinValue(2).MaxValue(16)
+                .Value_Lambda([this](){return FMath::RoundToInt(Read(TEXT("ColorSteps"),-1));})
+                .OnValueChanged_Lambda([this](int32 I){Write(TEXT("ColorSteps"),-1,float(I));})]];
+        Field(TEXT("Color saturation"),TEXT("ColorSaturation"),0,2);
+        Box->AddSlot().AutoHeight()[SNew(SCheckBox).IsEnabled_Lambda([this](){return CanMask();})
+            .IsChecked_Lambda([this](){return ClipsAlpha()?ECheckBoxState::Checked:ECheckBoxState::Unchecked;})
+            .OnCheckStateChanged_Lambda([this](ECheckBoxState V){if(Current())SetSurfaceFlags(CullModeIndex(),V==ECheckBoxState::Checked,AlphaCutoff());})
+            [SNew(STextBlock).Text(T(TEXT("Alpha clipping")))]];
+        Box->AddSlot().AutoHeight().Padding(2,3)[SNew(SHorizontalBox)
+            .Visibility_Lambda([this](){return ClipsAlpha()?EVisibility::Visible:EVisibility::Collapsed;})
+            +SHorizontalBox::Slot()[SNew(STextBlock).Text(T(TEXT("Alpha cutoff")))]
+            +SHorizontalBox::Slot()[SNew(SSpinBox<float>).MinValue(0).MaxValue(1).Delta(.01f)
+                .Value_Lambda([this](){return AlphaCutoff();})
+                .OnValueCommitted_Lambda([this](float V,ETextCommit::Type){if(ClipsAlpha())SetSurfaceFlags(CullModeIndex(),true,V);})]];
+        Box->AddSlot().AutoHeight().Padding(2,3)[SNew(SHorizontalBox)
+            +SHorizontalBox::Slot()[SNew(STextBlock).Text(T(TEXT("Culling")))]
+            +SHorizontalBox::Slot()[SNew(SComboButton).IsEnabled_Lambda([this](){return CanMask();}).OnGetMenuContent(this,&SPanelTools::SurfaceMenu,true)
+                .ButtonContent()[SNew(STextBlock).Text_Lambda([this](){return T(CullLabel(CullModeIndex()));})]]];
+        Help(TEXT("Alpha clipping and culling apply to opaque and masked materials. Unreal may compile a shader when they change."));
         Section(1,TEXT("MatCap"),TEXT("material capture pearl steel satin reflection tint rotation blend mask"));
         Help(TEXT("Pick a preset or select a color texture in the Content Browser. Orbit the camera to see the reflection. Reduce Intensity when layering with Hair Shading."));
         Box->AddSlot().AutoHeight()[SNew(SCheckBox)
@@ -954,6 +1767,7 @@ public:
         Box->AddSlot().AutoHeight()[SNew(STextBlock).AutoWrapText(true).Text_Lambda([this](){
             if(!Current()) return T(TEXT("Select a Toon material slot first."));
             if(Read(TEXT("HairEnabled"),-1)>.5f) return T(TEXT("Hair Shading takes priority. Turn it off below to use Stylized Specular."));
+            if(Read(TEXT("ClothEnabled"),-1)>.5f) return T(TEXT("Cloth Shading overrides these highlights in white areas of the cloth mask."));
             return T(TEXT("Try Metal on a curved surface. Orbit the camera or adjust Lighting > Light XYZ. Size widens the spot. MatCap stays independent."));
         })];
         auto SpecParent=Box;
@@ -987,6 +1801,94 @@ public:
         Button(TEXT("Use Selected Specular Mask"),[this](){AssignSurfaceTexture(TEXT(""),TEXT("SpecMask"));});
         Button(TEXT("Clear Specular Mask"),[this](){AssignSurfaceTexture(TEXT("White"),TEXT("SpecMask"));});
 
+        Section(1,TEXT("Emission"),TEXT("glow map bloom HDR"));
+        SpecToggle(TEXT("GlowEnabled"),TEXT("Enable Emission"));
+        auto EmissionParent=Box;
+        Box=SNew(SVerticalBox).Visibility_Lambda([this](){return Read(TEXT("GlowEnabled"),-1)>.5f?EVisibility::Visible:EVisibility::Collapsed;});
+        EmissionParent->AddSlot().AutoHeight()[Box];
+        Swatch(TEXT("Emission Color (HDR)"),TEXT("GlowColor"));
+        Field(TEXT("Emission Intensity"),TEXT("GlowPower"),0,8);
+        CapLabel(TEXT("GlowMap"),TEXT("Emission Map (RGB)   "));
+        Button(TEXT("Use Selected Emission Map"),[this](){AssignSurfaceTexture(TEXT(""),TEXT("GlowMap"));});
+        Button(TEXT("Clear Emission Map"),[this](){AssignSurfaceTexture(TEXT("White"),TEXT("GlowMap"));});
+        Field(TEXT("Bloom Contribution"),TEXT("GlowContribution"),0,2);
+        Help(TEXT("Black pixels stay dark. A white map lights the entire material. For a halo, enable Rendering > Stylized Bloom > Emission Only. Set Contribution to zero to keep the surface bright without feeding that halo."));
+        Box=EmissionParent;
+        Section(1,TEXT("Hair Transparency"),TEXT("eyebrows bangs reveal UV region picker"));
+        Help(TEXT("Enable Rendering > Hair Transparency. Assign Bangs to the fringe and Feature to the eyebrow slot. Only overlapping pixels are blended."));
+        BrowOptions(TEXT("BrowRole"),TEXT("Role"),{TEXT("Off"),TEXT("Bangs"),TEXT("Feature")});
+        auto RevealBox=Box;
+        auto RevealGroup=[this,&Box,RevealBox](int32 Role,int32 Source=-1){
+            Box=SNew(SVerticalBox).Visibility_Lambda([this,Role,Source](){
+                return FMath::RoundToInt(Read(TEXT("BrowRole"),-1))==Role && (Source<0 || FMath::RoundToInt(Read(TEXT("BrowSource"),-1))==Source)?EVisibility::Visible:EVisibility::Collapsed;
+            });
+            RevealBox->AddSlot().AutoHeight()[Box];
+        };
+        RevealGroup(1);
+        Field(TEXT("Feature Visibility"),TEXT("BrowOpacity"),0,1);
+        Help(TEXT("White allows brows through. Black blocks them. Empty includes the entire material."));
+        Button(TEXT("Use Selected Bangs Mask (R)"),[this](){AssignSurfaceTexture(TEXT(""),TEXT("BrowMask"));});
+        Button(TEXT("Clear Bangs Mask"),[this](){AssignSurfaceTexture(TEXT("White"),TEXT("BrowMask"));});
+        RevealGroup(2);
+        BrowOptions(TEXT("BrowSource"),TEXT("Feature Source"),{TEXT("UV Regions"),TEXT("Painted Mask"),TEXT("Dedicated Mesh")});
+        RevealGroup(2,0);
+        Help(TEXT("Empty regions reveal nothing. Bounds use Unity UVs with V increasing upwards."));
+        Button(TEXT("Open UV Region Picker"),[this](){OpenRegionPicker(false);});
+        for(int32 I=0;I<2;I++){
+            const FString Prefix=I?TEXT("Brow B "):TEXT("Brow A ");
+            for(int32 K=0;K<4;K++){
+                const TCHAR* Label[]={TEXT("Min U"),TEXT("Min V"),TEXT("Max U"),TEXT("Max V")};
+                const FString Title=Prefix+Label[K];
+                Field(*Title,*FString::Printf(TEXT("Brow%d%d"),I,K),0,1);
+            }
+        }
+        RevealGroup(2,1);
+        Help(TEXT("Select a linear mask with white brows on black. An empty mask reveals nothing."));
+        Button(TEXT("Use Selected Brow Mask (R)"),[this](){AssignSurfaceTexture(TEXT(""),TEXT("FeatureMask"));});
+        Button(TEXT("Clear Brow Mask"),[this](){AssignSurfaceTexture(TEXT("White"),TEXT("FeatureMask"));});
+        RevealGroup(2,2);
+        Help(TEXT("Only for a material used exclusively by eyebrows. Never use this on a shared face material."));
+        RevealGroup(2);
+        Swatch(TEXT("Feature Tint"),TEXT("BrowTint"));
+        Field(TEXT("Maximum Gap"),TEXT("BrowDistance"),.001f,.5f);
+        Field(TEXT("Side Fade"),TEXT("BrowFade"),0,1);
+        Help(TEXT("Maximum Gap is measured in metres. Reduce it to exclude distant surfaces."));
+        Section(1,TEXT("Cloth Shading"),TEXT("fabric silk cotton velvet fiber sheen roughness anisotropy mask"));
+        Box->AddSlot().AutoHeight()[SNew(STextBlock).AutoWrapText(true).Text_Lambda([this](){
+            if(!Current())return T(TEXT("Select a clothing slot. Use Setup > Apply Toon to This Slot if needed."));
+            if(Read(TEXT("HairEnabled"),-1)>.5f)return T(TEXT("Hair Shading takes priority. Disable it below to use Cloth Shading."));
+            return FText::GetEmpty();
+        })];
+        auto ClothParent=Box;
+        Box=SNew(SVerticalBox).Visibility_Lambda([this](){return Current() && Read(TEXT("HairEnabled"),-1)<.5f?EVisibility::Visible:EVisibility::Collapsed;});
+        ClothParent->AddSlot().AutoHeight()[Box];
+        SpecToggle(TEXT("ClothEnabled"),TEXT("Enable Cloth Shading"));
+        auto ClothGroup=Box;
+        Box=SNew(SVerticalBox).Visibility_Lambda([this](){return Read(TEXT("ClothEnabled"),-1)>.5f?EVisibility::Visible:EVisibility::Collapsed;});
+        ClothGroup->AddSlot().AutoHeight()[Box];
+        Help(TEXT("Choose a fabric, then rotate the atmosphere sun or orbit the camera. Cloth replaces standard and stylized highlights inside the mask. MatCap and rim lights remain independent."));
+        auto Fabrics=SNew(SHorizontalBox);
+        Box->AddSlot().AutoHeight()[Fabrics];
+        int32 FabricIndex=0;
+        for(const TCHAR* Name:{TEXT("Cotton"),TEXT("Silk"),TEXT("Velvet")}){
+            const int32 I=FabricIndex++;
+            Fabrics->AddSlot().Padding(1)[SNew(SButton).Text(T(Name)).HAlign(HAlign_Center)
+                .OnClicked_Lambda([this,I](){ClothPreset(I);return FReply::Handled();})];
+        }
+        Swatch(TEXT("Fiber Tint"),TEXT("ClothTint"));
+        Field(TEXT("Edge Sheen"),TEXT("ClothSheen"),0,2);
+        Field(TEXT("Surface Reflection"),TEXT("ClothGloss"),0,2);
+        Field(TEXT("Roughness"),TEXT("ClothRoughness"),0,1);
+        Field(TEXT("Anisotropy"),TEXT("ClothStretch"),0,1);
+        auto ClothFields=Box;
+        Box=SNew(SVerticalBox).Visibility_Lambda([this](){return Read(TEXT("ClothStretch"),-1)>0?EVisibility::Visible:EVisibility::Collapsed;});
+        ClothFields->AddSlot().AutoHeight()[Box];
+        Field(TEXT("Fiber Angle (degrees)"),TEXT("ClothAngle"),-90,90);
+        Box=ClothFields;
+        CapLabel(TEXT("ClothMask"),TEXT("Cloth Mask (R)   "));
+        Button(TEXT("Use Selected Cloth Mask"),[this](){AssignSurfaceTexture(TEXT(""),TEXT("ClothMask"));});
+        Button(TEXT("Clear Cloth Mask"),[this](){AssignSurfaceTexture(TEXT("White"),TEXT("ClothMask"));});
+        Help(TEXT("Roughness widens reflections. Anisotropy stretches them along UVs. Try 0 and 90 degrees on Silk. Pick a linear texture in the Content Browser. White or empty applies cloth. Black keeps the original highlights."));
         Section(1,TEXT("Hair Shading"),TEXT("strand highlights anisotropic flow mask ring secondary breakup"));
         Help(TEXT("Choose a hair slot and apply Toon. Highlights follow the camera and Lighting > Light XYZ. Use local Z for upright strands. Shared instances affect all matching slots."));
         Box->AddSlot().AutoHeight()[SNew(SCheckBox)
@@ -1048,7 +1950,7 @@ public:
         Field(TEXT("Ring Motion"),TEXT("HairRingFollow"),0,1);
         Help(TEXT("4   Highlight Mask (R)\nWhite reveals all three bands. Black hides them."));
         HairMap(false);
-        Section(1,TEXT("Skin Shading"),TEXT("artistic skin soft toon hard cel color override steps"));
+        Section(1,TEXT("Artistic Skin"),TEXT("artistic skin soft toon hard cel color override steps"));
         Help(TEXT("Body Skin only. Soft Toon keeps the original ramp. Artistic Skin separates lit and shadow colors. Steps 0 or 1 gives a continuous transition."));
         auto Modes=SNew(SHorizontalBox);
         Box->AddSlot().AutoHeight()[Modes];
@@ -1064,46 +1966,252 @@ public:
         Field(TEXT("Shadow Steps"),TEXT("ShadowSteps"),0,8,-1,true);
         Swatch(TEXT("Light Color"),TEXT("ArtLight"));
         Swatch(TEXT("Shadow Color"),TEXT("ArtShadow"));
-        Field(TEXT("Skin Amount"),TEXT("SkinAmount"),0,1,-1,true);
-        Swatch(TEXT("Skin Warmth"),TEXT("Warmth"));
-        Field(TEXT("Scatter"),TEXT("Scatter"),0,1,-1,true);
-        Field(TEXT("Scatter Width"),TEXT("SkinWidth"),.001f,1,-1,true);
-        Field(TEXT("Backlight"),TEXT("Transmission"),0,2,-1,true);
-        Section(1,TEXT("Shadows & Boundary"),TEXT("threshold softness line width ramp"));
-        Field(TEXT("Threshold"),TEXT("Threshold"),-1,1);
-        Field(TEXT("Softness"),TEXT("Softness"),.001f,1);
-        Field(TEXT("Ramp"),TEXT("RampStrength"),0,1,-1,true);
-        Field(TEXT("Ramp Start"),TEXT("RampStart"),0,1,-1,true);
-        Field(TEXT("Ramp Pivot"),TEXT("RampPivot"),0,1,-1,true);
-        Swatch(TEXT("Shadow Tint"),TEXT("ShadowTint"));
-        Field(TEXT("Line Width (px)"),TEXT("LineWidth"),0,20,-1,true);
-        Field(TEXT("Line Softness"),TEXT("LineFeather"),0,1,-1,true);
-        Field(TEXT("Line Opacity"),TEXT("LineOpacity"),0,1,-1,true);
+
+        Section(1,TEXT("Skin Shading"),TEXT("diffuse wrap transmission mask thin areas ears backlight"));
+        SpecToggle(TEXT("SkinAmount"),TEXT("Enable Skin Shading"));
+        auto SkinParent=Box;
+        Box=SNew(SVerticalBox).Visibility_Lambda([this](){return Read(TEXT("SkinAmount"),-1)>.5f?EVisibility::Visible:EVisibility::Collapsed;});
+        SkinParent->AddSlot().AutoHeight()[Box];
+        Help(TEXT("Rotate the key to the side to inspect warm shadow transitions. Move it behind the character for edge transmission. This is a stylized approximation."));
+        auto SkinRow=SNew(SHorizontalBox);
+        Box->AddSlot().AutoHeight()[SkinRow];
+        auto SkinPreset=[this,SkinRow](const TCHAR* Label,float Wrap,float Width,float Back){
+            SkinRow->AddSlot().Padding(1)[SNew(SButton).Text(T(Label)).HAlign(HAlign_Center)
+                .OnClicked_Lambda([this,Wrap,Width,Back](){
+                    FScopedTransaction Tx(T(TEXT("Apply skin preset")));
+                    Write(TEXT("Scatter"),-1,Wrap);Write(TEXT("SkinWidth"),-1,Width);Write(TEXT("Transmission"),-1,Back);
+                    return FReply::Handled();
+                })];
+        };
+        SkinPreset(TEXT("Soft Face"),.12f,.35f,.15f);
+        SkinPreset(TEXT("Body"),.22f,.5f,.4f);
+        SkinPreset(TEXT("Ears"),.25f,.6f,1.3f);
+        Swatch(TEXT("Scattering Tint"),TEXT("Warmth"));
+        Field(TEXT("Diffuse Wrap"),TEXT("Scatter"),0,1);
+        Field(TEXT("Wrap Width"),TEXT("SkinWidth"),.02f,1);
+        Field(TEXT("Backlight Strength"),TEXT("Transmission"),0,2);
+        auto SkinTexture=[this,&Box](const TCHAR* Title,FName Key){
+            Box->AddSlot().AutoHeight()[SNew(SHorizontalBox)
+                +SHorizontalBox::Slot()[SNew(STextBlock).Text(T(Title))]
+                +SHorizontalBox::Slot()[SNew(SObjectPropertyEntryBox).AllowedClass(UTexture2D::StaticClass()).AllowClear(true)
+                .ObjectPath_Lambda([this,Key](){
+                    UTexture* Tex=nullptr;
+                    if(auto* MI=Current()) MI->GetTextureParameterValue(FMaterialParameterInfo(Key),Tex);
+                    return Tex && Tex->GetName()!=TEXT("T_HairWhite")?Tex->GetPathName():FString();
+                }).OnObjectChanged_Lambda([this,Key](const FAssetData& Asset){
+                    AssignSurfaceTexture(Asset.IsValid()?TEXT(""):TEXT("White"),Key,Cast<UTexture2D>(Asset.GetAsset()));
+                })]];
+        };
+        SkinTexture(TEXT("Thin Areas (R)"),TEXT("ThinMap"));
+        Help(TEXT("Thin Areas controls backlight only. Paint ears white and thick areas black. Skin Mask below controls both effects. Empty maps are white."));
+        SkinTexture(TEXT("Mask (R)"),TEXT("SkinMask"));
+        Button(TEXT("Create and Assign Linear PNG"),[this](){CreateArtMask(TEXT("SkinMask"));});
+        Box=SkinParent;
+        Section(1,TEXT("Shadows & Boundary"),TEXT("body shading match face threshold softness line width ramp custom toon gradient stop preset"));
+        Swatch(TEXT("Shadow tint"),TEXT("ShadowTint"));
+        Field(TEXT("Light threshold"),TEXT("Threshold"),-1,1);
+        Field(TEXT("Band softness"),TEXT("Softness"),.005f,.5f);
+        Box->AddSlot().AutoHeight()[SNew(SHorizontalBox)
+            +SHorizontalBox::Slot()[SNew(STextBlock).Text(T(TEXT("Body Shading")))]
+            +SHorizontalBox::Slot()[SNew(SComboButton).OnGetMenuContent_Lambda([this](){
+                FMenuBuilder Menu(true,nullptr);
+                int32 I=0;
+                for(const TCHAR* Name:{TEXT("Auto"),TEXT("Match Face"),TEXT("Original")}){
+                    Menu.AddMenuEntry(T(Name),FText(),FSlateIcon(),FUIAction(FExecuteAction::CreateLambda([this,I](){Write(TEXT("BodyShading"),-1,I);})));
+                    ++I;
+                }
+                return Menu.MakeWidget();
+            }).ButtonContent()[SNew(STextBlock).Text_Lambda([this](){
+                float Mode=Read(TEXT("BodyShading"),-1);
+                return T(Mode<.5f?TEXT("Auto"):Mode<1.5f?TEXT("Match Face"):TEXT("Original"));
+            })]]];
+        auto BodyParent=Box;
+        Box=SNew(SVerticalBox).Visibility_Lambda([this](){return Read(TEXT("BodyShading"),-1)<1.5f?EVisibility::Visible:EVisibility::Collapsed;});
+        BodyParent->AddSlot().AutoHeight()[Box];
+        Field(TEXT("Body Shadow Softness"),TEXT("BodySoftness"),.001f,.5f);
+        Help(TEXT("Auto matches clean face lighting on shared two-socket skin materials. Choose Match Face for separate skin materials. Matched areas skip cast shadows and MatCap."));
+        Box=BodyParent;
+        Field(TEXT("Contact Shadow Receive"),TEXT("ContactReceive"),0,1);
+        Field(TEXT("Shadow ramp position"),TEXT("RampStart"),0,1,-1,true);
+        Field(TEXT("Ramp boundary"),TEXT("RampPivot"),0,1);
+        Field(TEXT("Line Width (px)"),TEXT("LineWidth"),0,20);
+        Field(TEXT("Line Softness"),TEXT("LineFeather"),0,1);
+        Field(TEXT("Line Opacity"),TEXT("LineOpacity"),0,1);
         Swatch(TEXT("Boundary Color"),TEXT("LineColor"));
-        Section(1,TEXT("Normal Editing"),TEXT("smoothing smooth normals"),false);
-        Help(TEXT("Blend shading normals toward an ellipsoid centered on the mesh bounds. Does not change geometry."));
+        Help(TEXT("Custom Toon Ramp Editor"));
+        Help(TEXT("Ramp texture / Ramp preset"));
+        Box->AddSlot().AutoHeight()[SNew(SObjectPropertyEntryBox).AllowedClass(UTexture2D::StaticClass())
+            .ObjectPath_Lambda([this](){auto* Tex=RampTexture();return Tex?Tex->GetPathName():FString();})
+            .OnObjectChanged_Lambda([this](const FAssetData& Asset){AssignRamp(Cast<UTexture2D>(Asset.GetAsset()));})];
+        auto RampBar=SNew(SVRLRampStrip).Texture_Lambda([this](){return RampTexture();});
+        Box->AddSlot().AutoHeight()[SNew(SHorizontalBox)
+            +SHorizontalBox::Slot().Padding(1)[SNew(SButton).Text(T(TEXT("New Ramp"))).HAlign(HAlign_Center)
+                .OnClicked_Lambda([this](){NewRamp(false);return FReply::Handled();})]
+            +SHorizontalBox::Slot().Padding(1)[SNew(SButton).Text(T(TEXT("Make Unique"))).HAlign(HAlign_Center)
+                .IsEnabled_Lambda([RampBar](){return RampBar->Ramp()!=nullptr;})
+                .OnClicked_Lambda([this](){NewRamp(true);return FReply::Handled();})]];
+        Field(TEXT("Ramp strength"),TEXT("RampStrength"),0,1);
+        Box->AddSlot().AutoHeight()[SNew(STextBlock).AutoWrapText(true)
+            .Visibility_Lambda([RampBar](){return RampBar->Ramp()?EVisibility::Collapsed:EVisibility::Visible;})
+            .Text_Lambda([this](){return T(RampTexture()?TEXT("External texture. Use Clamp and select New Ramp to edit stops."):IsBody()?TEXT("Using the built-in skin gradient. New Ramp creates an editable preset in VRL/Ramps."):TEXT("Choose a texture or create a new ramp to enable gradient shading."));})];
+        auto ShadowParent=Box;
+        Box=SNew(SVerticalBox).Visibility_Lambda([RampBar](){return RampBar->Ramp()?EVisibility::Visible:EVisibility::Collapsed;});
+        ShadowParent->AddSlot().AutoHeight()[Box];
+        Help(TEXT("Shadow to light, left to right. Double-click the strip to add a stop. Drag a handle to move it. Edits affect all users of this preset."));
+        Box->AddSlot().AutoHeight()[RampBar];
+        Box->AddSlot().AutoHeight()[SNew(SHorizontalBox)
+            +SHorizontalBox::Slot().AutoWidth()[SNew(SButton).Text(T(TEXT("Previous"))).OnClicked_Lambda([RampBar](){RampBar->Cycle(-1);return FReply::Handled();})]
+            +SHorizontalBox::Slot().HAlign(HAlign_Center).VAlign(VAlign_Center)[SNew(STextBlock).Text_Lambda([RampBar](){
+                auto* R=RampBar->Ramp();return R?T(FString::Printf(TEXT("Stop %d of %d"),RampBar->Index()+1,R->Stops.Num())):FText::GetEmpty();})]
+            +SHorizontalBox::Slot().AutoWidth()[SNew(SButton).Text(T(TEXT("Next"))).OnClicked_Lambda([RampBar](){RampBar->Cycle(1);return FReply::Handled();})]];
+        Box->AddSlot().AutoHeight()[SNew(SHorizontalBox)
+            +SHorizontalBox::Slot()[SNew(STextBlock).Text(T(TEXT("Color")))]
+            +SHorizontalBox::Slot()[SNew(SButton).OnClicked_Lambda([RampBar](){RampBar->PickColor();return FReply::Handled();})
+                [SNew(SColorBlock).Color_Lambda([RampBar](){return SVRLRampStrip::Display(RampBar->Stop().RGB);}).Size(FVector2D(80,16))]]];
+        auto RampSlider=[&Box,RampBar](bool Position){
+            Box->AddSlot().AutoHeight()[SNew(SHorizontalBox)
+                .Visibility_Lambda([RampBar,Position](){return (Position?RampBar->Interior():RampBar->Index()>0 && RampBar->Stop().Edge!=EVRLRampEdge::Hard)?EVisibility::Visible:EVisibility::Collapsed;})
+                +SHorizontalBox::Slot()[SNew(STextBlock).Text(T(Position?TEXT("Position"):TEXT("Softness")))]
+                +SHorizontalBox::Slot()[SNew(SSpinBox<float>).MinValue(0).MaxValue(1).Delta(.001f)
+                    .Value_Lambda([RampBar,Position](){return Position?RampBar->Stop().Position:RampBar->Stop().Width;})
+                    .OnBeginSliderMovement_Lambda([RampBar](){RampBar->Begin();})
+                    .OnEndSliderMovement_Lambda([RampBar](float){RampBar->End();})
+                    .OnValueChanged_Lambda([RampBar,Position](float V){
+                        if(Position)RampBar->MoveStop(V);
+                        else if(!FMath::IsNearlyEqual(V,RampBar->Stop().Width))RampBar->Change([V](FVRLRampStop& S){S.Width=V;});
+                    })]];
+        };
+        RampSlider(true);
+        auto EdgeRow=SNew(SHorizontalBox).Visibility_Lambda([RampBar](){return RampBar->Index()>0?EVisibility::Visible:EVisibility::Collapsed;});
+        Box->AddSlot().AutoHeight()[EdgeRow];
+        EdgeRow->AddSlot().AutoWidth().VAlign(VAlign_Center)[SNew(STextBlock).Text(T(TEXT("Incoming edge ")))];
+        const TCHAR* EdgeNames[]={TEXT("Linear"),TEXT("Smooth"),TEXT("Hard")};
+        for(int32 I=0;I<3;++I){
+            EdgeRow->AddSlot().Padding(1)[SNew(SButton).Text(T(EdgeNames[I])).HAlign(HAlign_Center)
+                .ButtonColorAndOpacity_Lambda([RampBar,I](){return int32(RampBar->Stop().Edge)==I?FSlateColor(FLinearColor(.15f,.4f,.72f)):FSlateColor(FLinearColor::White);})
+                .OnClicked_Lambda([RampBar,I](){RampBar->Change([I](FVRLRampStop& S){S.Edge=EVRLRampEdge(I);});return FReply::Handled();})];
+        }
+        RampSlider(false);
+        Help(TEXT("Softness controls how much of the preceding interval blends into this stop. Zero makes a hard edge."));
+        Box->AddSlot().AutoHeight()[SNew(SButton).Text(T(TEXT("Remove Stop"))).HAlign(HAlign_Center)
+            .IsEnabled_Lambda([RampBar](){return RampBar->Interior();}).OnClicked_Lambda([RampBar](){RampBar->Remove();return FReply::Handled();})];
+        Box->AddSlot().AutoHeight()[SNew(SButton).Text(T(TEXT("Set Ramp Boundary to Stop"))).HAlign(HAlign_Center)
+            .IsEnabled_Lambda([this,RampBar](){return RampBar->Interior();})
+            .ToolTipText(T(TEXT("Align the boundary to an interior stop. Raise Line Width to see the line on a regular Toon material.")))
+            .OnClicked_Lambda([this,RampBar](){Write(TEXT("RampPivot"),-1,RampBar->Stop().Position);return FReply::Handled();})];
+        Button(TEXT("Save Ramp"),[this](){SaveRamp();});
+        Box=ShadowParent;
+        auto ArtMask=[this,&Button,&CapLabel](FName Key){
+            CapLabel(Key,TEXT("Mask (R)   "));
+            Button(TEXT("Use Selected Mask"),[this,Key](){AssignSurfaceTexture(TEXT(""),Key);});
+            Button(TEXT("Create and Assign Linear PNG"),[this,Key](){CreateArtMask(Key);});
+            Button(TEXT("Clear Mask"),[this,Key](){AssignSurfaceTexture(TEXT("White"),Key);});
+        };
+        Section(1,TEXT("Shadow Mask"),TEXT("paint darken lift both invert linear png"));
+        SpecToggle(TEXT("PaintEnabled"),TEXT("Enable Shadow Mask"));
+        auto PaintParent=Box;
+        Box=SNew(SVerticalBox).Visibility_Lambda([this](){return Read(TEXT("PaintEnabled"),-1)>.5f?EVisibility::Visible:EVisibility::Collapsed;});
+        PaintParent->AddSlot().AutoHeight()[Box];
+        BrowOptions(TEXT("PaintMode"),TEXT("Mode"),{TEXT("Darken"),TEXT("Lift"),TEXT("Both")});
+        Box->AddSlot().AutoHeight()[SNew(STextBlock).AutoWrapText(true).Text_Lambda([this](){
+            const float Mode=Read(TEXT("PaintMode"),-1);
+            return T(Mode>1.5f?TEXT("Black adds shadow, 50% gray preserves lighting and white lifts shadows. An empty mask is white."):Mode>.5f?TEXT("Black lifts shadows. White keeps the current lighting."):TEXT("Black adds shadow. White keeps the current lighting."));
+        })];
+        ArtMask(TEXT("PaintMap"));
+        SpecToggle(TEXT("PaintInvert"),TEXT("Invert"));
+        Field(TEXT("Strength"),TEXT("PaintStrength"),0,1);
+        Help(TEXT("Paint the red channel on UV0 with sRGB off. Edit the PNG in SourceArt/VRL and reimport the asset in VRL/Masks. Preview shows shadow in black, unchanged lighting in gray and lift in white. Contact and bangs shadows stay separate."));
+        Box=PaintParent;
+        Section(1,TEXT("Normal Editing"),TEXT("smoothing smooth normals shape cylinder ellipsoid direction fit mask"));
+        SpecToggle(TEXT("EditNormals"),TEXT("Enable Normal Editing"));
+        auto NormalParent=Box;
+        Box=SNew(SVerticalBox).Visibility_Lambda([this](){return Read(TEXT("EditNormals"),-1)>.5f?EVisibility::Visible:EVisibility::Collapsed;});
+        NormalParent->AddSlot().AutoHeight()[Box];
+        BrowOptions(TEXT("EditShape"),TEXT("Shape"),{TEXT("Direction"),TEXT("Ellipsoid"),TEXT("Cylinder")});
+        Field(TEXT("Normal Blend"),TEXT("EditWeight"),0,1);
+        auto NormalFields=Box;
+        auto ShapeGroup=[this,&Box,NormalFields](int32 Bits){
+            Box=SNew(SVerticalBox).Visibility_Lambda([this,Bits](){
+                const int32 Shape=FMath::Clamp(FMath::RoundToInt(Read(TEXT("EditShape"),-1)),0,2);
+                return (Bits & (1<<Shape))?EVisibility::Visible:EVisibility::Collapsed;
+            });
+            NormalFields->AddSlot().AutoHeight()[Box];
+        };
+        auto NormalVector=[&Field](FName Param,float Min,float Max){
+            Field(TEXT("X"),Param,Min,Max,0);
+            Field(TEXT("Y"),Param,Min,Max,1);
+            Field(TEXT("Z"),Param,Min,Max,2);
+        };
+        ShapeGroup(5);
+        Box->AddSlot().AutoHeight()[SNew(STextBlock).Text_Lambda([this](){return T(Read(TEXT("EditShape"),-1)<.5f?TEXT("Local Direction"):TEXT("Cylinder Axis"));})];
+        NormalVector(TEXT("EditAxis"),-1,1);
+        Box->AddSlot().AutoHeight()[SNew(STextBlock).Text(T(TEXT("Enter a nonzero direction."))).Visibility_Lambda([this](){
+            return FVector(Read(TEXT("EditAxis"),0),Read(TEXT("EditAxis"),1),Read(TEXT("EditAxis"),2)).IsNearlyZero()?EVisibility::Visible:EVisibility::Collapsed;
+        })];
+        ShapeGroup(6);
+        Box->AddSlot().AutoHeight()[SNew(SComboButton).OnGetMenuContent(this,&SPanelTools::NormalFitMenu)
+            .ButtonContent()[SNew(STextBlock).Text(T(TEXT("Fit to Mesh Bounds")))]];
+        Help(TEXT("Local Center (cm)"));
+        NormalVector(TEXT("EditCenter"),-100000,100000);
+        ShapeGroup(2);
+        Help(TEXT("Local Radii (cm)"));
+        NormalVector(TEXT("EditRadii"),.01f,100000);
+        ShapeGroup(6);
+        Help(TEXT("Fit uses the entire mesh. Adjust the center for a smaller region. Shapes stay in mesh space and do not follow individual bones."));
+        Box=NormalFields;
+        ArtMask(TEXT("EditMask"));
+        Help(TEXT("White or empty applies the edit. Black preserves shading normals. Inspect Edited Normals in Material Preview. Face SDF keeps its own boundary. Mesh and outline normals stay unchanged."));
+        Box=NormalParent;
         Field(TEXT("Normal Smoothing"),TEXT("NormalSmooth"),0,.95f,-1,true);
+        Section(1,TEXT("Rim Light"),TEXT("material rim light color strength tightness fresnel"));
+        Help(TEXT("Raise Rim strength and orbit the camera. Tightness narrows the lit edge. Use Rendering Debug View > Rim Light to isolate it with the lighting rig rim."));
+        Field(TEXT("Rim strength"),TEXT("RimStrength"),0,1);
+        Swatch(TEXT("Rim color"),TEXT("RimColor"));
+        Field(TEXT("Rim tightness"),TEXT("RimPower"),1,8);
         Section(1,TEXT("Outline"),TEXT("edge contour silhouette width color"));
         Help(TEXT("Outline the selected slot only. Start at 0.9 px. Closed opaque meshes work best. Use opacity for a quick comparison."));
         Button(TEXT("Apply Outline"),[this](){SetOutline(true);});
         Swatch(TEXT("Outline Color"),TEXT("OutlineColor"));
         Field(TEXT("Width (px)"),TEXT("OutlineWidth"),0,5);
         Field(TEXT("Opacity"),TEXT("OutlineOpacity"),0,1);
+        Field(TEXT("Deformation influence"),TEXT("DeformationInfluence"),0,1);
+        Field(TEXT("Minimum dynamic width"),TEXT("OutlineMinWidth"),0,5);
+        Field(TEXT("Maximum dynamic width"),TEXT("OutlineMaxWidth"),0,5);
+        Help(TEXT("Enable animation-driven outlines in Character first. Stretch widens the line and compression narrows it. Zero influence keeps the base width."));
         Button(TEXT("Remove Outline"),[this](){SetOutline(false);});
-        Section(2,TEXT("Bangs Shadow"),TEXT("hair fringe light shadow bake bangs shadow"));
-        Help(TEXT("Pin the head with Use selected model. Choose Body Skin and calibrate above. Select the front hair mesh in the Outliner in a neutral pose, then bake. Re-bake after changing hair geometry."));
-        Button(TEXT("Bake and Assign Selected Bangs"),[this](){
-            auto* A=GEditor->GetSelectedActors()->GetTop<AActor>();
-            UPrimitiveComponent* Source=nullptr;
-            if(A){
-                TInlineComponentArray<UPrimitiveComponent*> Parts(A);
-                for(auto* Part:Parts) if(Part->IsA<USkeletalMeshComponent>() || Part->IsA<UStaticMeshComponent>()){
-                    if(Source){Status=TEXT("Select an actor with one front hair mesh.");return;}
-                    Source=Part;
-                }
-            }
-            BakeBangs(Source);
-        });
+        Section(2,TEXT("Animation-driven outlines"),TEXT("skeletal deformation dynamic strain stretch compression width"));
+        Help(TEXT("Select the character root. Enable adds missing VRL outlines to skeletal Toon slots and sets influence to 1. Other overlays are preserved. CPU skinning samples bone animation only."));
+        Button(TEXT("Enable animation-driven outlines on selected model"),[this](){SetSampling(true);});
+        Button(TEXT("Disable sampling and keep outlines"),[this](){SetSampling(false);});
+        Help(TEXT("Choose a skeletal material slot above to inspect its sampler. Width controls are in Material > Outline. Existing vertex overrides and painted alpha are protected. Reserve custom primitive data 30 and enable Allow CPU Access on each LOD for builds."));
+        Box->AddSlot().AutoHeight()[SNew(STextBlock).AutoWrapText(true).Text_Lambda([this](){
+            auto* S=Sampler();return T(!S?FString(TEXT("No sampler on this mesh.")):!S->bEnabled?FString(TEXT("Sampling disabled.")):S->Status);
+        })];
+        for(int I=0;I<3;I++){
+            Box->AddSlot().AutoHeight().Padding(2)[SNew(SHorizontalBox)
+                +SHorizontalBox::Slot()[SNew(STextBlock).Text(T(I==0?TEXT("Sensitivity"):I==1?TEXT("Smoothing"):TEXT("Updates per second")))]
+                +SHorizontalBox::Slot()[SNew(SSpinBox<float>).MinValue(I==0?1.f:I==1?0.f:5.f).MaxValue(I==0?12.f:I==1?30.f:60.f)
+                    .IsEnabled_Lambda([this](){return Sampler()!=nullptr;}).Delta(.5f)
+                    .Value_Lambda([this,I](){auto* S=Sampler();return !S?0.f:I==0?S->Sensitivity:I==1?S->Smoothing:S->UpdatesPerSecond;})
+                    .OnValueCommitted_Lambda([this,I](float V,ETextCommit::Type){if(auto* S=Sampler()){
+                        FScopedTransaction Tx(T(TEXT("Adjust outline sampling")));S->Modify();
+                        (I==0?S->Sensitivity:I==1?S->Smoothing:S->UpdatesPerSecond)=V;
+                    }})]];
+        }
+        Help(TEXT("Capture uses the current scene pose for this mesh and LOD until reset, disable or reload. Split animation previews use the imported pose."));
+        Button(TEXT("Capture current pose as reference"),[this](){if(auto* S=Sampler())S->CaptureReferencePose();});
+        Button(TEXT("Reset reference pose"),[this](){if(auto* S=Sampler())S->ResetReferencePose();});
+
+        Section(2,TEXT("Bangs Shadow"),TEXT("hair fringe light shadow bake bangs shadow blending multiply min unified artistic overlap protection"));
+        Help(TEXT("Choose the character root and calibrated Body Skin slot. All matching slots cast together. Use a separate material for rear hair if it shares the bangs material."));
+        Box->AddSlot().AutoHeight()[SNew(SHorizontalBox)
+            +SHorizontalBox::Slot()[SNew(STextBlock).Text(T(TEXT("Bangs material")))]
+            +SHorizontalBox::Slot()[SNew(SComboButton).OnGetMenuContent(this,&SPanelTools::HairMenu)
+                .ButtonContent()[SNew(STextBlock).Text_Lambda([this](){
+                    auto* Mat=BangsMaterial();return T(Mat?Mat->GetName():FString(TEXT("Select hair material...")));
+                })]]];
+        Box->AddSlot().AutoHeight()[SNew(STextBlock).AutoWrapText(true).Text_Lambda([this](){return T(HairList());})];
+        Button(TEXT("Bake and Assign Bangs Mask"),[this](){BakeBangs(HairMatches(BangsMaterial()));});
         Box->AddSlot().AutoHeight()[SNew(STextBlock).AutoWrapText(true).Text_Lambda([this](){
             auto* Mask=AssignedBangs();
             auto* Frame=FaceFrame();
@@ -1114,45 +2222,51 @@ public:
             .IsChecked_Lambda([this](){return Read(TEXT("FringeEnabled"),-1)>.5f?ECheckBoxState::Checked:ECheckBoxState::Unchecked;})
             .OnCheckStateChanged_Lambda([this](ECheckBoxState State){Write(TEXT("FringeEnabled"),-1,State==ECheckBoxState::Checked?1.f:0.f);})
             [SNew(STextBlock).Text(T(TEXT("Enable Bangs Shadow")))]];
+        Box->AddSlot().AutoHeight().Padding(2,3)[SNew(SHorizontalBox)
+            +SHorizontalBox::Slot().VAlign(VAlign_Center)[SNew(STextBlock).Text(T(TEXT("Shadow Blending")))]
+            +SHorizontalBox::Slot()[SNew(SComboButton).IsEnabled_Lambda([this](){return IsBody();})
+                .OnGetMenuContent(this,&SPanelTools::BlendMenu)
+                .ButtonContent()[SNew(STextBlock).Text_Lambda([this](){return T(BlendName(FringeMode()));})]]];
+        {
+            auto ParentBox=Box;
+            Box=SNew(SVerticalBox).Visibility_Lambda([this](){return FringeMode()==3?EVisibility::Visible:EVisibility::Collapsed;});
+            ParentBox->AddSlot().AutoHeight()[Box];
+            Field(TEXT("Overlap Protection"),TEXT("FringeProtection"),0,1,-1,true);
+            Box=ParentBox;
+        }
+        Box->AddSlot().AutoHeight().Padding(2,3)[SNew(STextBlock).AutoWrapText(true).Text_Lambda([this](){
+            if(!IsBody())return T(TEXT("Choose the face Body Skin material to edit shadow blending."));
+            if(FringeMode() && (!FaceFrame() || Read(TEXT("FaceWeight"),-1)<=0 || Read(TEXT("FaceEnabled"),-1)<.5f))
+                return T(TEXT("Calibrate Face SDF and raise Shadow Strength in Character > Face shading to blend shadows."));
+            return T(BlendHint(FringeMode()));
+        })];
         Swatch(TEXT("Shadow Tint"),TEXT("FringeTint"));
         Field(TEXT("Shadow Strength"),TEXT("FringeStrength"),0,1,-1,true);
         Field(TEXT("Light Travel"),TEXT("FringeDistance"),0,.25f,-1,true);
         Field(TEXT("Vertical Drop"),TEXT("FringeDrop"),-.1f,.2f,-1,true);
         Field(TEXT("Edge Softness"),TEXT("FringeSoftness"),0,4,-1,true);
-        Field(TEXT("SDF Shadow Protection"),TEXT("FringeProtection"),0,1,-1,true);
         Help(TEXT("Select a Directional Light and click Follow. Rotate it with Realtime enabled. Increase Vertical Drop to reveal the shadow below the hair."));
         Button(TEXT("Follow Selected Directional Light"),[this](){Follow(true);});
         Button(TEXT("Use Material Light"),[this](){Follow(false);});
         Button(TEXT("Preview Bangs Shadow"),[this](){
             if(!IsBody()) Status=TEXT("Choose the head Body Skin slot first.");
             else if(!FaceFrame()) Status=TEXT("Calibrate from eye bones under Face shading first.");
-            else if(!AssignedBangs()) Status=TEXT("Select the front hair actor and click Bake and Assign Selected Bangs.");
+            else if(!AssignedBangs()) Status=TEXT("Choose a bangs material and click Bake and Assign Bangs Mask.");
             else if(Read(TEXT("FringeEnabled"),-1)<.5f) Status=TEXT("Turn on Enable Bangs Shadow first.");
             else {Preview(12);Status=TEXT("White = shadow. Use front lighting. Click Final to exit.");}
         });
         Button(TEXT("Final"),[this](){Preview(0);});
         Section(2,TEXT("Dynamic Hair Shadow"),TEXT("bangs fringe animation live"));
-        Help(TEXT("Pin the calibrated head. Select the front hair actor and bind it. A missing fallback mask is baked automatically. Live capture uses the entire selected mesh. Use a separate face material per character."));
-        Button(TEXT("Bind Selected Hair"),[this](){
-            auto* A=GEditor->GetSelectedActors()->GetTop<AActor>();
-            UMeshComponent* Source=nullptr;
-            if(A){
-                TInlineComponentArray<UMeshComponent*> Parts(A);
-                for(auto* Part:Parts) if(Part->IsA<USkeletalMeshComponent>() || Part->IsA<UStaticMeshComponent>()){
-                    if(Source){Status=TEXT("Select an actor with one front hair mesh.");return;}
-                    Source=Part;
-                }
-            }
-            BindDynamicHair(Source);
-        });
+        Help(TEXT("Bind the selected bangs material in a neutral pose. Rebind after changing slots or meshes. Use a separate face material per character."));
+        Button(TEXT("Bind Dynamic Hair"),[this](){BindDynamicHair(HairMatches(BangsMaterial()));});
         Box->AddSlot().AutoHeight()[SNew(STextBlock).AutoWrapText(true).Text_Lambda([this](){
             auto* Frame=FaceFrame();
-            auto* Part=Frame?Frame->HairSource.Get():nullptr;
-            if(!Part || Frame->HairSlot!=Slot) return T(TEXT("No live hair source for this slot."));
-            return T(Part->GetOwner()->GetActorLabel()+(Frame->IsCapturingHair()?TEXT(" | Live 512 x 512"):TEXT(" | Baked fallback")));
+            if(!Frame || !Frame->HasHairSource() || Frame->HairSlot!=Slot)return T(TEXT("No live hair source for this slot."));
+            return T((Frame->HairMaterial?Frame->HairMaterial->GetName():FString(TEXT("Legacy whole mesh"))) +
+                       (Frame->IsCapturingHair()?TEXT(" | Live 512 x 512"):TEXT(" | Baked fallback")));
         })];
         Box->AddSlot().AutoHeight()[SNew(SCheckBox)
-            .IsEnabled_Lambda([this](){auto* Frame=FaceFrame();return Frame && Frame->HairSlot==Slot && Frame->HairSource.IsValid();})
+            .IsEnabled_Lambda([this](){auto* Frame=FaceFrame();return Frame && Frame->HairSlot==Slot && Frame->HasHairSource() && Frame->EditorMask && Frame->HairMaterial==BangsMaterial();})
             .IsChecked_Lambda([this](){auto* Frame=FaceFrame();return Frame && Frame->HairSlot==Slot && Frame->DynamicHair?ECheckBoxState::Checked:ECheckBoxState::Unchecked;})
             .OnCheckStateChanged_Lambda([this](ECheckBoxState State){
                 if(auto* Frame=FaceFrame()){
@@ -1189,7 +2303,8 @@ public:
         Button(TEXT("Lid Shadow"),[this](){EyePreview(10);});
         Button(TEXT("Pupil Projection"),[this](){EyePreview(11);});
         Button(TEXT("Final"),[this](){EyePreview(0);});
-        Section(2,TEXT("Socket UV Regions"),TEXT("eye atlas islands"),false);
+        Section(2,TEXT("Socket UV Regions"),TEXT("eye atlas islands UV region picker"),false);
+        Button(TEXT("Open UV Region Picker"),[this](){OpenRegionPicker(true);});
         Help(TEXT("Use UE UV0 coordinates, V down. Set each center and half size. A zero half size disables that island. Use Socket Mask to check for spill."));
         Field(TEXT("A Center U"),TEXT("SocketAU"),0,1,-1,true);
         Field(TEXT("A Center V"),TEXT("SocketAV"),0,1,-1,true);
@@ -1201,14 +2316,82 @@ public:
         Field(TEXT("B Half Height"),TEXT("SocketBH"),0,1,-1,true);
         Button(TEXT("Flip Horizontal Light"),[this](){if(IsBody()) Write(TEXT("SocketFlip"),-1,Read(TEXT("SocketFlip"),-1)>.5f?0.f:1.f);});
 
-        Section(2,TEXT("Face shading"),TEXT("face sdf softness boundary strength width scatter ramp"));
+        Section(2,TEXT("Face shading"),TEXT("face sdf generator texture curve softness boundary strength width scatter ramp clean match material shadows anchors bones calibration"));
         Help(TEXT("For a shared Body Skin slot, calibrate in a neutral pose. White coverage marks the face. Dimensions are in eye distances. Set Face Weight to zero to disable."));
-        Button(TEXT("Calibrate from eye bones"),[this](){BindFace();});
+        auto FaceGroup=Box;
+        Box=SNew(SVerticalBox).Visibility_Lambda([this](){return IsBody()?EVisibility::Visible:EVisibility::Collapsed;});
+        FaceGroup->AddSlot().AutoHeight()[Box];
+        SpecToggle(TEXT("FaceEnabled"),TEXT("Enable Face SDF"));
+        SpecToggle(TEXT("FaceClean"),TEXT("Clean Face Lighting"));
+        Help(TEXT("Keep the face free of MatCap, highlights, rim and rig fill. Bangs and socket shadows remain active."));
+        SpecToggle(TEXT("FaceMatchShadow"),TEXT("Match Material Shadows"));
+        auto SharedFace=Box;
+        Box=SNew(SVerticalBox).Visibility_Lambda([this](){return Read(TEXT("FaceMatchShadow"),-1)<.5f?EVisibility::Visible:EVisibility::Collapsed;});
+        SharedFace->AddSlot().AutoHeight()[Box];
+        Swatch(TEXT("Face shadow color"),TEXT("FaceTint"));
+        Box=SNew(SVerticalBox).Visibility_Lambda([this](){return Read(TEXT("FaceMatchShadow"),-1)>.5f && !CoolStyle() && Read(TEXT("RampStrength"),-1)>0?EVisibility::Visible:EVisibility::Collapsed;});
+        SharedFace->AddSlot().AutoHeight()[Box];
+        Field(TEXT("Shadow ramp position"),TEXT("FaceRampPoint"),0,1,-1,true);
+        Box=SharedFace;
+        Button(TEXT("Calibrate from eye bones"),[this](){BindFace();AnchorMesh.Reset();});
+        Help(TEXT("Head Calibration / Use a neutral pose. Select bones or sockets below. Optional eye marker actors override the bone selection. Up uses the mesh Z axis unless a reference actor is assigned."));
+        for(int I=0;I<3;I++){
+            Box->AddSlot().AutoHeight().Padding(2)[SNew(SHorizontalBox)
+                +SHorizontalBox::Slot().VAlign(VAlign_Center)[SNew(STextBlock).Text(T(I==0?TEXT("Head anchor"):I==1?TEXT("Eye A"):TEXT("Eye B")))]
+                +SHorizontalBox::Slot()[SNew(SComboButton).OnGetMenuContent(this,&SPanelTools::AnchorMenu,I)
+                    .ButtonContent()[SNew(STextBlock).Text_Lambda([this,I](){SyncAnchors();return T(Anchors[I].ToString());})]]];
+            Box->AddSlot().AutoHeight().Padding(2)[SNew(SHorizontalBox)
+                +SHorizontalBox::Slot().VAlign(VAlign_Center)[SNew(STextBlock).Text(T(I==0?TEXT("Up reference"):I==1?TEXT("Eye A marker"):TEXT("Eye B marker")))]
+                +SHorizontalBox::Slot()[SNew(SObjectPropertyEntryBox).AllowedClass(AActor::StaticClass())
+                    .ObjectPath_Lambda([this,I](){SyncAnchors();return Markers[I].IsValid()?Markers[I]->GetPathName():FString();})
+                    .OnObjectChanged_Lambda([this,I](const FAssetData& A){SyncAnchors();Markers[I]=Cast<AActor>(A.GetAsset());})]];
+        }
+        Button(TEXT("Calibrate from eye anchors"),[this](){ManualFace(false);});
+        Button(TEXT("Calibrate from eye sockets"),[this](){ManualFace(true);});
+        Help(TEXT("Eye sockets uses both Socket UV Regions on this material. If the projection faces backwards, flip the tracked frame."));
+        Button(TEXT("Flip tracked frame"),[this](){if(auto* F=FaceFrame()){
+            FScopedTransaction Tx(T(TEXT("Flip face frame")));F->Modify();F->FlipForward=!F->FlipForward;F->Refresh();GEditor->RedrawLevelEditingViewports();
+        }else Status=TEXT("Calibrate the face first.");});
+        Box->AddSlot().AutoHeight()[SNew(STextBlock).AutoWrapText(true).Text_Lambda([this](){
+            auto* F=FaceFrame();
+            return T(F?FString(TEXT("Tracked head / "))+F->HeadBone.ToString()+(F->bUseAnchors?TEXT(" / calibrated anchors"):TEXT(" / live eye bones")):FString(TEXT("No tracked head.")));
+        })];
+        Box=FaceGroup;
         Button(TEXT("Preview Face Coverage"),[this](){if(IsBody()) Preview(7);else Status=TEXT("Select Body Skin first.");});
         Button(TEXT("Preview Face SDF"),[this](){if(IsBody()) Preview(8);else Status=TEXT("Select Body Skin first.");});
         Button(TEXT("Final"),[this](){Preview(0);});
+        Help(TEXT("Face SDF texture / Body Skin only. Clear to restore the built-in texture."));
+        Box->AddSlot().AutoHeight()[SNew(SObjectPropertyEntryBox).AllowedClass(UTexture2D::StaticClass())
+            .IsEnabled_Lambda([this](){return IsBody();})
+            .ObjectPath_Lambda([this](){auto* Tex=FaceTexture();return Tex?Tex->GetPathName():FString();})
+            .OnObjectChanged_Lambda([this](const FAssetData& Asset){AssignFaceSDF(Cast<UTexture2D>(Asset.GetAsset()));})];
+        Help(TEXT("Face SDF generator   /   Shadow boundary"));
+        Help(TEXT("X runs from chin to forehead. Y moves the boundary from left to right. Drag points, double-click to add, right-click to remove. The grayscale preview shows the draft, not the assigned texture."));
+        auto BoundaryEditor=SNew(SVRLFaceCurve);
+        Box->AddSlot().AutoHeight().Padding(2)[BoundaryEditor];
+        auto Inputs=SNew(SHorizontalBox);
+        Box->AddSlot().AutoHeight()[Inputs];
+        for(int I=0;I<3;I++){
+            Inputs->AddSlot().Padding(2)[SNew(SVerticalBox)
+                +SVerticalBox::Slot().AutoHeight()[SNew(STextBlock).Text(T(I==0?TEXT("Height"):I==1?TEXT("Boundary"):TEXT("Tangent")))]
+                +SVerticalBox::Slot().AutoHeight()[SNew(SSpinBox<float>).MinValue(I==2?-64.f:0.f).MaxValue(I==2?64.f:1.f).Delta(.001f)
+                    .Value_Lambda([BoundaryEditor,I](){return BoundaryEditor->Value(I);})
+                    .OnBeginSliderMovement_Lambda([BoundaryEditor](){BoundaryEditor->Remember();})
+                    .OnValueChanged_Lambda([BoundaryEditor,I](float V){BoundaryEditor->Set(I,V);})
+                    .OnValueCommitted_Lambda([BoundaryEditor,I](float V,ETextCommit::Type){if(V!=BoundaryEditor->Value(I)){BoundaryEditor->Remember();BoundaryEditor->Set(I,V);}})]];
+        }
+        Box->AddSlot().AutoHeight()[SNew(SHorizontalBox)
+            +SHorizontalBox::Slot().Padding(2)[SNew(SButton).Text(T(TEXT("Undo Edit"))).OnClicked_Lambda([BoundaryEditor](){BoundaryEditor->Undo();return FReply::Handled();})]
+            +SHorizontalBox::Slot().Padding(2)[SNew(SButton).Text(T(TEXT("Reset Curve"))).OnClicked_Lambda([BoundaryEditor](){BoundaryEditor->Replace(FVRLFaceBoundary());return FReply::Handled();})]
+            +SHorizontalBox::Slot().Padding(2)[SNew(SButton).Text(T(TEXT("Load Curve"))).OnClicked_Lambda([this,BoundaryEditor](){
+                FVRLFaceBoundary Saved;
+                if(Saved.Load(FaceTexture())){BoundaryEditor->Replace(Saved);Status=TEXT("Loaded curve from the assigned texture.");}
+                else Status=TEXT("No stored curve. Use Reset Curve for the built-in shape.");
+                return FReply::Handled();})]];
+        Button(TEXT("Generate and assign Face SDF"),[this,BoundaryEditor](){GenerateFaceSDF(BoundaryEditor->Curve);});
+        Help(TEXT("Each generation creates a new 256 x 256 texture in VRL/FaceSDF. All users of this material instance share the change. Save All to keep it. Load Curve reads the assigned asset after switching characters."));
         Field(TEXT("Shadow softness"),TEXT("FaceSoftness"),.001f,.25f,-1,true);
-        Help(TEXT("Face SDF and body skin share the same ramp, scattering and shadow boundary. Adjust the body transition under Shadows & Boundary."));
+        Help(TEXT("Match Material Shadows uses the shared palette. Set the face ramp position here and the body ramp position under Shadows & Boundary."));
         Field(TEXT("Projection Width"),TEXT("FaceWidth"),.5f,6,-1,true);
         Field(TEXT("Projection Height"),TEXT("FaceHeight"),.5f,6,-1,true);
         Field(TEXT("Horizontal Shift"),TEXT("FaceShiftX"),-2,2,-1,true);
@@ -1217,15 +2400,164 @@ public:
         Field(TEXT("Shadow strength"),TEXT("FaceWeight"),0,1);
         Field(TEXT("Shadow offset"),TEXT("FaceOffset"),-.5f,.5f);
         Field(TEXT("Vertical Influence"),TEXT("VerticalInfluence"),0,1);
-        Section(3,TEXT("Lighting Controller"),TEXT("key directional sun fill"));
-        Help(TEXT("Copy takes a snapshot. For live Body Skin lighting, use Character > Bangs Shadow > Follow Selected Directional Light. Use Material Light to restore XYZ control."));
+        Section(3,TEXT("Stylized Lighting Controller"),TEXT("key directional sun fill rim studio daylight sunset night"));
+        FDetailsViewArgs LightArgs;
+        LightArgs.bAllowSearch=false;
+        LightArgs.bShowOptions=false;
+        LightArgs.bHideSelectionTip=true;
+        LightArgs.NameAreaSettings=FDetailsViewArgs::HideNameArea;
+        LightArgs.bUpdatesFromSelection=false;
+        LightingDetails=FModuleManager::LoadModuleChecked<FPropertyEditorModule>("PropertyEditor").CreateDetailView(LightArgs);
+        LightingDetails->SetIsPropertyVisibleDelegate(FIsPropertyVisible::CreateLambda([](const FPropertyAndParent& P){
+            return P.Property.GetOwnerClass()==UVRLLightingController::StaticClass();
+        }));
+        BindLighting();
+        Help(TEXT("The key is a scene Directional Light. Atmosphere Sun Light Index 0 takes priority, then the brightest visible directional light. Fill and rim affect all VRL Toon surfaces."));
+        Box->AddSlot().AutoHeight()[SNew(STextBlock).Text_Lambda([this](){
+            return T(FString(TEXT("Key Light: "))+(LightingKey.IsValid()?LightingKey->GetActorLabel():TEXT("None")));
+        })];
+        Button(TEXT("Find Scene Main Light"),[this](){
+            BindLighting();
+            if(LightingKey.IsValid()){
+                GEditor->SelectNone(false,true,false);
+                GEditor->SelectActor(LightingKey.Get(),true,true);
+            }
+        });
+        auto LightParent=Box;
+        Box=SNew(SVerticalBox).Visibility_Lambda([this](){return LightingKey.IsValid()?EVisibility::Collapsed:EVisibility::Visible;});
+        LightParent->AddSlot().AutoHeight()[Box];
+        Button(TEXT("Create Directional Key Light"),[this](){LightingAction(-3);});
+        Box=SNew(SVerticalBox).Visibility_Lambda([this](){return LightingKey.IsValid() && !LightingRig.IsValid()?EVisibility::Visible:EVisibility::Collapsed;});
+        LightParent->AddSlot().AutoHeight()[Box];
+        Help(TEXT("Adding the controller stores the current key without changing it. All Toon materials will follow the scene key. Use a Movable light for runtime adjustments."));
+        Button(TEXT("Add Lighting Controller"),[this](){LightingAction(-2);});
+        Box=SNew(SVerticalBox).Visibility_Lambda([this](){return LightingRig.IsValid()?EVisibility::Visible:EVisibility::Collapsed;});
+        LightParent->AddSlot().AutoHeight()[Box];
+        Help(TEXT("Presets change the scene key and both Toon lights. Use Ctrl+Z to undo. Preset intensities use Unity values in Unreal lux. Check scene exposure after switching presets."));
+        auto RigRow=SNew(SHorizontalBox);
+        Box->AddSlot().AutoHeight()[RigRow];
+        const TCHAR* RigNames[]={TEXT("Studio"),TEXT("Daylight"),TEXT("Sunset"),TEXT("Night")};
+        for(int32 I=0;I<4;++I)
+            RigRow->AddSlot().FillWidth(1).Padding(1)[SNew(SButton).Text(T(RigNames[I])).HAlign(HAlign_Center)
+                .OnClicked_Lambda([this,I](){LightingAction(I);return FReply::Handled();})];
+        Box->AddSlot().AutoHeight()[LightingDetails.ToSharedRef()];
+        Button(TEXT("Restore Original Key"),[this](){LightingAction(-1);});
+        Help(TEXT("Yaw offsets follow the key. Elevation is measured from the horizon. Width follows surface normals. For pixel width use Rendering > Screen Space Rim Light. Restore Original Key keeps the current fill and rim."));
+        Box=LightParent;
+        Section(3,TEXT("Material Lighting"),TEXT("key xyz copy snapshot"));
+        Help(TEXT("Light XYZ applies when no scene lighting controller is active. Copy takes a snapshot. Key Strength and Ambient Fill remain local to Body Skin."));
         Button(TEXT("Copy Selected Directional Light"),[this](){CopyLight();});
         Field(TEXT("Light X"),TEXT("LightWS"),-1,1,0);
         Field(TEXT("Light Y"),TEXT("LightWS"),-1,1,1);
         Field(TEXT("Light Z"),TEXT("LightWS"),-1,1,2);
         Field(TEXT("Key Strength"),TEXT("KeyStrength"),0,3,-1,true);
         Field(TEXT("Ambient Fill"),TEXT("Fill"),0,1,-1,true);
-        Section(4,TEXT("Rendering Debug View"),TEXT("normal mask shadow ramp line boundary albedo"));
+        FDetailsViewArgs EdgeArgs;
+        EdgeArgs.bAllowSearch=false;
+        EdgeArgs.bShowOptions=false;
+        EdgeArgs.bHideSelectionTip=true;
+        EdgeArgs.NameAreaSettings=FDetailsViewArgs::HideNameArea;
+        EdgeArgs.bUpdatesFromSelection=false;
+        EdgeDetails=FModuleManager::LoadModuleChecked<FPropertyEditorModule>("PropertyEditor").CreateDetailView(EdgeArgs);
+        EdgeDetails->SetIsPropertyVisibleDelegate(FIsPropertyVisible::CreateLambda([](const FPropertyAndParent& P){
+            return P.Property.GetOwnerClass()==AVRLInnerOutline::StaticClass() && P.Property.GetMetaData(TEXT("Category"))==TEXT("Inner Outline") && P.Property.GetFName()!=TEXT("bInnerOutline");
+        }));
+        RimDetails=FModuleManager::LoadModuleChecked<FPropertyEditorModule>("PropertyEditor").CreateDetailView(EdgeArgs);
+        RimDetails->SetIsPropertyVisibleDelegate(FIsPropertyVisible::CreateLambda([](const FPropertyAndParent& P){
+            return P.Property.GetOwnerClass()==AVRLInnerOutline::StaticClass() && P.Property.GetMetaData(TEXT("Category"))==TEXT("Screen Space Rim Light") && P.Property.GetFName()!=TEXT("bScreenRim");
+        }));
+        ContactDetails=FModuleManager::LoadModuleChecked<FPropertyEditorModule>("PropertyEditor").CreateDetailView(EdgeArgs);
+        ContactDetails->SetIsPropertyVisibleDelegate(FIsPropertyVisible::CreateLambda([](const FPropertyAndParent& P){
+            return P.Property.GetOwnerClass()==AVRLInnerOutline::StaticClass() && P.Property.GetMetaData(TEXT("Category"))==TEXT("Contact Shadow") && P.Property.GetFName()!=TEXT("bContactShadow");
+        }));
+        BloomDetails=FModuleManager::LoadModuleChecked<FPropertyEditorModule>("PropertyEditor").CreateDetailView(EdgeArgs);
+        BloomDetails->SetIsPropertyVisibleDelegate(FIsPropertyVisible::CreateLambda([](const FPropertyAndParent& P){
+            return P.Property.GetOwnerClass()==AVRLInnerOutline::StaticClass() && P.Property.GetMetaData(TEXT("Category"))==TEXT("Stylized Bloom") && P.Property.GetFName()!=TEXT("bStylizedBloom");
+        }));
+        GradeDetails=FModuleManager::LoadModuleChecked<FPropertyEditorModule>("PropertyEditor").CreateDetailView(EdgeArgs);
+        GradeDetails->SetIsPropertyVisibleDelegate(FIsPropertyVisible::CreateLambda([](const FPropertyAndParent& P){
+            return P.Property.GetOwnerClass()==AVRLInnerOutline::StaticClass() && P.Property.GetMetaData(TEXT("Category"))==TEXT("Stylized Color Grading") && P.Property.GetFName()!=TEXT("bColorGrading");
+        }));
+        BindEdges();
+        auto EffectToggle=[this,&Box](bool Rim){
+        Box->AddSlot().AutoHeight()[SNew(SCheckBox)
+            .IsChecked_Lambda([this,Rim](){return Inner.IsValid() && (Rim?Inner->bScreenRim:Inner->bInnerOutline) ? ECheckBoxState::Checked : ECheckBoxState::Unchecked;})
+            .OnCheckStateChanged_Lambda([this,Rim](ECheckBoxState V){
+                ToggleScreenEffect(Rim?&AVRLInnerOutline::bScreenRim:&AVRLInnerOutline::bInnerOutline,V);
+            })[SNew(STextBlock).Text(T(Rim?TEXT("Screen Space Rim Light"):TEXT("Inner Outline")))]];
+        };
+        Section(4,TEXT("Rendering Debug View"),TEXT("base color world normal shadow face sdf specular rim light UV checker emission hair mask overlap"));
+        Box->AddSlot().AutoHeight()[SNew(SHorizontalBox)
+            +SHorizontalBox::Slot().FillWidth(.35f)[SNew(STextBlock).Text(T(TEXT("View")))]
+            +SHorizontalBox::Slot()[SNew(SComboButton).OnGetMenuContent(this,&SPanelTools::ViewMenu)
+                .ButtonContent()[SNew(STextBlock).Text_Lambda([this](){return T(Views[ViewIndex].Name);})]]];
+        Box->AddSlot().AutoHeight()[SNew(SHorizontalBox).Visibility_Lambda([this](){return ViewIndex==7?EVisibility::Visible:EVisibility::Collapsed;})
+            +SHorizontalBox::Slot().FillWidth(.35f)[SNew(STextBlock).Text(T(TEXT("Tiles")))]
+            +SHorizontalBox::Slot()[SNew(SSpinBox<int32>).MinValue(2).MaxValue(128).Value_Lambda([this](){return CheckerTiles;})
+                .OnValueChanged_Lambda([this](int32 N){CheckerTiles=N;SyncView(0);if(GEditor)GEditor->RedrawLevelEditingViewports();})]];
+        Box->AddSlot().AutoHeight().Padding(2)[SNew(STextBlock).AutoWrapText(true).Text_Lambda([this](){return T(Views[ViewIndex].Hint);})];
+        Section(4,TEXT("Hair Transparency"),TEXT("bangs eyebrows feature reveal"));
+        Box->AddSlot().AutoHeight()[SNew(SCheckBox)
+            .IsChecked_Lambda([this](){return Inner.IsValid() && Inner->bHairTransparency ? ECheckBoxState::Checked:ECheckBoxState::Unchecked;})
+            .OnCheckStateChanged_Lambda([this](ECheckBoxState V){ToggleScreenEffect(&AVRLInnerOutline::bHairTransparency,V);})
+            [SNew(STextBlock).Text(T(TEXT("Hair Transparency")))]];
+        Help(TEXT("In Material > Hair Transparency assign Bangs to the fringe and Feature to the brows. Set Inner Outline > Debug View to Final. Save the level to keep changes."));
+        Section(4,TEXT("Contact Shadow"),TEXT("depth ray collar shadow"));
+        Box->AddSlot().AutoHeight()[SNew(SCheckBox)
+            .IsChecked_Lambda([this](){return Inner.IsValid() && Inner->bContactShadow ? ECheckBoxState::Checked:ECheckBoxState::Unchecked;})
+            .OnCheckStateChanged_Lambda([this](ECheckBoxState V){ToggleScreenEffect(&AVRLInnerOutline::bContactShadow,V);})
+            [SNew(STextBlock).Text(T(TEXT("Contact Shadow")))]];
+        Help(TEXT("Rotate the main Directional Light and look under a collar or between overlapping Toon surfaces. Use Final in Inner Outline. Ray Length and Depth Range are in meters. Adjust Contact Shadow Receive under Material > Shadows & Boundary."));
+        Box->AddSlot().AutoHeight()[SNew(SBox).Visibility_Lambda([this](){return Inner.IsValid() && Inner->bContactShadow ? EVisibility::Visible:EVisibility::Collapsed;})[ContactDetails.ToSharedRef()]];
+        Section(4,TEXT("Stylized Bloom"),TEXT("emission glow threshold halo"));
+        Box->AddSlot().AutoHeight()[SNew(SCheckBox)
+            .IsChecked_Lambda([this](){return Inner.IsValid() && Inner->bStylizedBloom ? ECheckBoxState::Checked:ECheckBoxState::Unchecked;})
+            .OnCheckStateChanged_Lambda([this](ECheckBoxState V){ToggleScreenEffect(&AVRLInnerOutline::bStylizedBloom,V);})
+            [SNew(STextBlock).Text(T(TEXT("Stylized Bloom")))]];
+        Help(TEXT("Emission Only uses visible Toon emission. Enable Material > Emission and try Threshold 0 for dim colors. Turn Emission Only off to include bright scene colors, sky and highlights. Set Inner Outline > Debug View to Final."));
+        Box->AddSlot().AutoHeight()[SNew(SBox).Visibility_Lambda([this](){return Inner.IsValid() && Inner->bStylizedBloom ? EVisibility::Visible:EVisibility::Collapsed;})[BloomDetails.ToSharedRef()]];
+        Section(4,TEXT("Stylized Color Grading"),TEXT("character only layers contrast exposure saturation presets"));
+        Box->AddSlot().AutoHeight()[SNew(SCheckBox)
+            .IsChecked_Lambda([this](){return Inner.IsValid() && Inner->bColorGrading ? ECheckBoxState::Checked:ECheckBoxState::Unchecked;})
+            .OnCheckStateChanged_Lambda([this](ECheckBoxState V){ToggleScreenEffect(&AVRLInnerOutline::bColorGrading,V);})
+            [SNew(STextBlock).Text(T(TEXT("Stylized Color Grading")))]];
+        auto GradeParent=Box;
+        Box=SNew(SVerticalBox).Visibility_Lambda([this](){return Inner.IsValid() && Inner->bColorGrading?EVisibility::Visible:EVisibility::Collapsed;});
+        GradeParent->AddSlot().AutoHeight()[Box];
+        Help(TEXT("Try Night to check the mask. Character Only grades visible Toon surfaces. Leave Character Layers empty for all characters or enter Actor Layers or Actor Tags on a character root. Turn Character Only off to include the sky and bloom. Use Final in Inner Outline."));
+        const TCHAR* Looks[]={TEXT("Neutral"),TEXT("Anime"),TEXT("Pastel"),TEXT("Sunset"),TEXT("Night"),TEXT("Cinematic")};
+        for(int32 RowIndex=0;RowIndex<2;++RowIndex){
+            auto PresetRow=SNew(SHorizontalBox);
+            Box->AddSlot().AutoHeight()[PresetRow];
+            for(int32 Col=0;Col<3;++Col){
+                const int32 LookIndex=RowIndex*3+Col;
+                PresetRow->AddSlot().FillWidth(1).Padding(2)[SNew(SButton).Text(T(Looks[LookIndex])).HAlign(HAlign_Center)
+                    .OnClicked_Lambda([this,LookIndex](){
+                        if(Inner.IsValid()){
+                            FScopedTransaction Tx(T(TEXT("Apply Color Grading Preset")));
+                            Inner->Modify();
+                            Inner->ApplyGradePreset(LookIndex);
+                            GradeDetails->ForceRefresh();
+                            GEditor->RedrawLevelEditingViewports();
+                        }
+                        return FReply::Handled();
+                    })];
+            }
+        }
+        Box->AddSlot().AutoHeight()[GradeDetails.ToSharedRef()];
+        Help(TEXT("Reduce Strength to blend with the original. Neutral resets the look and preserves the layer selection."));
+        Box=GradeParent;
+        Section(4,TEXT("Screen Space Rim Light"),TEXT("silhouette direction edge depth light"));
+        EffectToggle(true);
+        Help(TEXT("Lights visible Toon surfaces. Start at 3 px. Main Light follows the brightest visible Directional Light. Manual uses 0 degrees for right and 90 for top. Save the level to keep changes."));
+        Box->AddSlot().AutoHeight()[SNew(STextBlock).AutoWrapText(true).Text(T(TEXT("Set Inner Outline > Debug View to Final to see the rim.")))
+            .Visibility_Lambda([this](){return Inner.IsValid() && Inner->bScreenRim && Inner->bInnerOutline && Inner->DebugView!=EVRLEdgeView::Final ? EVisibility::Visible:EVisibility::Collapsed;})];
+        Box->AddSlot().AutoHeight()[SNew(SBox).Visibility_Lambda([this](){return Inner.IsValid() && Inner->bScreenRim ? EVisibility::Visible:EVisibility::Collapsed;})[RimDetails.ToSharedRef()]];
+        Section(4,TEXT("Inner Outline"),TEXT("smooth normal outline depth edges crease angle"));
+        EffectToggle(false);
+        Help(TEXT("Applies to Toon meshes in this level. Save the level to keep the settings. Compare Smooth Normal Outline in Debug View > Normal Edges, then return to Final. Depth Edges bypasses smoothing."));
+        Box->AddSlot().AutoHeight()[SNew(SBox).Visibility_Lambda([this](){return Inner.IsValid() && Inner->bInnerOutline ? EVisibility::Visible : EVisibility::Collapsed;})[EdgeDetails.ToSharedRef()]];
+        Section(4,TEXT("Body Skin Diagnostics"),TEXT("normal mask shadow ramp line boundary albedo"),false);
         Help(TEXT("Preview Body Skin slots on the selected mesh. Final restores normal shading. Uses custom primitive data index 31."));
         int32 D=0;
         for(const TCHAR* Name:{TEXT("Final"),TEXT("Albedo"),TEXT("Normals"),TEXT("Shadow Mask"),TEXT("Toon Ramp"),TEXT("Shadow Boundary"),TEXT("Skin Mask"),TEXT("Face Coverage"),TEXT("Face SDF"),TEXT("Socket Mask"),TEXT("Lid Shadow"),TEXT("Pupil Projection"),TEXT("Bangs Shadow")})
@@ -1235,13 +2567,61 @@ public:
         }
         Section(4,TEXT("Environment"),TEXT("rendering exposure bloom studio"),false);
         Box->AddSlot().AutoHeight()[SNew(SEnvironment)];
-        Section(5,TEXT("Material Usage"),TEXT("performance mesh slots count"));
-        Button(TEXT("Analyze target"),[this](){
-            auto Items=Choices();TSet<UPrimitiveComponent*> Parts; TSet<UMaterialInterface*> Materials;
-            for(auto Item:Items){Parts.Add(Item.Part.Get());if(auto* M=Item.Part->GetMaterial(Item.Index)) Materials.Add(M);}
-            Status=FString::Printf(TEXT("%d meshes | %d slots | %d unique materials"),Parts.Num(),Items.Num(),Materials.Num());
-        });
-        Section(6,TEXT("Material Presets"),TEXT("save load skin"));
+        Section(5,TEXT("Shader Performance Analyzer"),TEXT("performance texture memory renderer triangles mesh materials usage estimate"));
+        Help(TEXT("Choose a root. Analyze the visible model and click an asset to locate it in the Content Browser."));
+        Button(TEXT("Analyze Current Model"),[this](){AnalyzeModel();});
+        Box->AddSlot().AutoHeight()[SAssignNew(PerfResults,SVerticalBox).Visibility_Lambda([this](){return Target.IsValid() && ReportRoot==Target?EVisibility::Visible:EVisibility::Collapsed;})];
+        Section(5,TEXT("Shader Feature Optimization"),TEXT("performance mobile standard high quality restore preview"));
+        Help(TEXT("Standard disables hair flow. Mobile also disables hair rings, MatCap, cloth reflections, skin shading amount and stylized specular. Alpha clipping and culling stay unchanged. Shared materials affect all users."));
+        Help(TEXT("High Quality restores only values reduced by this window and still unchanged. Save a character preset before editing. Use Ctrl+Z to undo a batch."));
+        auto Tiers=SNew(SHorizontalBox);
+        Box->AddSlot().AutoHeight()[Tiers];
+        for(int I=0;I<3;I++){
+            Tiers->AddSlot().Padding(1)[SNew(SButton).HAlign(HAlign_Center).Text(T(I==0?TEXT("Mobile"):I==1?TEXT("Standard"):TEXT("High Quality")))
+                .ButtonColorAndOpacity_Lambda([this,I](){return FSlateColor(QualityTier==I?FLinearColor(.12f,.36f,.65f):FLinearColor::White);})
+                .OnClicked_Lambda([this,I](){QualityTier=I;ReviewQuality(false);return FReply::Handled();})];
+        }
+        Box->AddSlot().AutoHeight().Padding(2,4)[SNew(SCheckBox)
+            .IsChecked_Lambda([this](){return SharedQuality?ECheckBoxState::Checked:ECheckBoxState::Unchecked;})
+            .OnCheckStateChanged_Lambda([this](ECheckBoxState V){SharedQuality=V==ECheckBoxState::Checked;ReviewQuality(false);})
+            [SNew(STextBlock).Text(T(TEXT("Include shared rendering effects")))]];
+        Help(TEXT("Shared effects affect the entire level. Standard also disables contact shadows and normal smoothing. Mobile disables additional screen effects. Include them again to restore."));
+        Button(TEXT("Preview Changes"),[this](){ReviewQuality(false);});
+        Box->AddSlot().AutoHeight()[SAssignNew(QualityResults,SVerticalBox).Visibility_Lambda([this](){return Target.IsValid() && Target==PlanRoot?EVisibility::Visible:EVisibility::Collapsed;})];
+        Box->AddSlot().AutoHeight().Padding(2)[SNew(SButton).HAlign(HAlign_Center).Text(T(TEXT("Apply Previewed Changes")))
+            .IsEnabled_Lambda([this](){return Target.IsValid() && Target==PlanRoot && PendingChanges.Num()>0;})
+            .OnClicked_Lambda([this](){ReviewQuality(true);return FReply::Handled();})];
+        Section(6,TEXT("Character Preset Manager"),TEXT("save load role auto match character lighting rendering"));
+        Help(TEXT("Choose a root with active Toon materials. Review target roles before saving. Match by asset, name or unique role. Skip keeps a target unchanged. Shared materials affect all users."));
+        Help(TEXT("Character preset"));
+        Box->AddSlot().AutoHeight()[SNew(SObjectPropertyEntryBox).AllowedClass(UVRLCharacterPreset::StaticClass())
+            .ObjectPath_Lambda([this](){return CharacterStyle.IsValid()?CharacterStyle->GetPathName():FString();})
+            .OnObjectChanged_Lambda([this](const FAssetData& A){CharacterStyle.Reset(Cast<UVRLCharacterPreset>(A.GetAsset()));Rematch();})];
+        Button(TEXT("Auto Match Again"),[this](){SyncStyles();Rematch();});
+        Box->AddSlot().AutoHeight()[SNew(STextBlock).AutoWrapText(true).Text_Lambda([this](){
+            if(StyleRows.IsEmpty())return T(TEXT("Apply Toon or exit Original comparison to list materials."));
+            return T(FString::Printf(TEXT("Target role   /   Apply from     (%d of %d matched)"),MatchedCount(),StyleRows.Num()));
+        })];
+        Box->AddSlot().AutoHeight()[SAssignNew(MappingBox,SVerticalBox)];
+        Box->AddSlot().AutoHeight().Padding(2)[SNew(SCheckBox).IsChecked_Lambda([this](){return WithLighting?ECheckBoxState::Checked:ECheckBoxState::Unchecked;})
+            .OnCheckStateChanged_Lambda([this](ECheckBoxState V){WithLighting=V==ECheckBoxState::Checked;})[SNew(STextBlock).Text(T(TEXT("Include scene lighting")))]];
+        Box->AddSlot().AutoHeight().Padding(2)[SNew(SCheckBox).IsChecked_Lambda([this](){return WithFX?ECheckBoxState::Checked:ECheckBoxState::Unchecked;})
+            .OnCheckStateChanged_Lambda([this](ECheckBoxState V){WithFX=V==ECheckBoxState::Checked;})[SNew(STextBlock).Text(T(TEXT("Include shared rendering effects")))]];
+        Help(TEXT("Optional settings affect the whole level. Character layers, debug views and the original key backup stay unchanged."));
+        Button(TEXT("Save New Character Preset"),[this](){PresetAction(true,true);});
+        Button(TEXT("Apply Character Preset"),[this](){PresetAction(false,true);});
+        Section(6,TEXT("Material Presets"),TEXT("graphic toon style save load skin"));
+        Help(TEXT("Preserve base texture, tint, masks, UVs, alpha, culling and face calibration. Ramp and MatCap textures are shared. Outline values apply to existing VRL outlines."));
+        Button(TEXT("Apply Graphic Toon look to selected materials"),[this](){PresetAction(false,false,true,true);});
+        Help(TEXT("Material preset / Content > VRL > Presets"));
+        Box->AddSlot().AutoHeight()[SNew(SObjectPropertyEntryBox).AllowedClass(UVRLMaterialPreset::StaticClass())
+            .ObjectPath_Lambda([this](){return MaterialStyleAsset.IsValid()?MaterialStyleAsset->GetPathName():FString();})
+            .OnObjectChanged_Lambda([this](const FAssetData& A){MaterialStyleAsset.Reset(Cast<UVRLMaterialPreset>(A.GetAsset()));})];
+        Button(TEXT("Save current material as new preset"),[this](){PresetAction(true,false);});
+        Button(TEXT("Apply preset to current material"),[this](){PresetAction(false,false);});
+        Button(TEXT("Apply preset to all selected stylized materials"),[this](){PresetAction(false,false,true);});
+        Section(6,TEXT("Local Skin Preset"),TEXT("legacy body skin"),false);
+
         Help(TEXT("One local Body Skin preset. Saving replaces the previous preset. Textures and light direction stay unchanged."));
         Button(TEXT("Save Skin Preset"),[this](){Style(true);});
         Button(TEXT("Load Skin Preset"),[this](){Style(false);});
@@ -1275,6 +2655,30 @@ public:
                         UE_LOG(LogTemp,Display,TEXT("VRLNormal %s"),*Status);
                         break;
                     }
+            }
+        }
+        if(FParse::Param(FCommandLine::Get(),TEXT("VRLSplitTest")))OpenSplit(GEditor->GetSelectedActors()->GetTop<AActor>());
+        if(FParse::Param(FCommandLine::Get(),TEXT("VRLDebugTest"))) SetGlobalDebug(11);
+        if(FParse::Param(FCommandLine::Get(),TEXT("VRLRampTest"))){
+            UseSelected();Pinned=true;
+            if(Current() && NewRamp(false)){
+                auto* R=RampBar->Ramp();
+                if(R && R->Stops.Num()==4){
+                    RampBar->Add(.25f);
+                    RampBar->MoveStop(.3f);
+                    RampBar->Change([](FVRLRampStop& S){S.Edge=EVRLRampEdge::Hard;});
+                    const bool Hard=RampTexture()->Filter==TF_Nearest && R->Sample(.29f)==R->Stops[0].RGB && R->Stops.Num()==5;
+                    RampBar->Remove();
+                    const bool Reset=RampTexture()->Filter==TF_Bilinear && R->Stops.Num()==4;
+                    NewRamp(true);
+                    RampBar->Cycle(1);
+                    RampBar->MoveStop(.35f);
+                    RampBar->Change([](FVRLRampStop& S){S.Width=.5f;});
+                    auto* Copy=RampBar->Ramp();
+                    if(Hard && Reset && R!=Copy && R->Stops[1].Position==.48f && Copy && Copy->Stops[1].Position==.35f &&
+                       Copy->Sample(.1f)==Copy->Stops[0].RGB && Read(TEXT("RampStrength"),-1)==1)
+                        UE_LOG(LogTemp,Display,TEXT("VRLRamp editing PASS"));
+                }
             }
         }
         if(FParse::Param(FCommandLine::Get(),TEXT("VRLSpecTest"))){
@@ -1312,9 +2716,17 @@ public:
                 if(!FaceFrame()) BindFace();
                 for(TActorIterator<AActor> It(Mesh->GetWorld());It;++It)
                     if(It->GetActorLabel()==TEXT("frontHair") && It->FindComponentByClass<USkeletalMeshComponent>()){
-                        BakeBangs(It->FindComponentByClass<USkeletalMeshComponent>());
-                        if(FParse::Param(FCommandLine::Get(),TEXT("VRLLiveTest")))
-                            BindDynamicHair(It->FindComponentByClass<USkeletalMeshComponent>());
+                        auto* Hair=It->FindComponentByClass<USkeletalMeshComponent>();
+                        PendingFrame=FaceFrame();
+                        PendingHair=Hair->GetMaterial(0);
+                        FVRLHairPart Part;Part.Mesh=Hair;Part.Slots.Add(0);
+                        if(FParse::Param(FCommandLine::Get(),TEXT("VRLSlotTest"))){
+                            if(auto* Root=It->GetAttachParentActor())Target=Root;
+                            auto Selected=HairMatches(BangsMaterial());
+                            UE_LOG(LogTemp,Display,TEXT("VRLBangs %s"),*HairList());
+                            BindDynamicHair(Selected);
+                        }else if(FParse::Param(FCommandLine::Get(),TEXT("VRLLiveTest")))BindDynamicHair({Part});
+                        else BakeBangs({Part});
                         UE_LOG(LogTemp,Display,TEXT("VRLBangs %s"),*Status);
                         break;
                     }
@@ -1404,6 +2816,7 @@ public:
         if (IsRunningCommandlet()) return;
         UToolMenus::UnRegisterStartupCallback(this);
         UToolMenus::UnregisterOwner(this);
+        if(auto Window=SplitWindow.Pin()) Window->RequestDestroyWindow();
         if (auto Tab=OpenTab.Pin()) Tab->RequestCloseTab();
         FGlobalTabmanager::Get()->UnregisterNomadTabSpawner(TabId);
     }

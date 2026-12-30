@@ -1,0 +1,5 @@
+float3 vrlGlow=0;
+[branch] if(GlowEnabled>.5 && GlowPower>0)
+    vrlGlow=Texture2DSample(GlowMap,GlowMapSampler,UV).rgb*GlowColor.rgb*GlowPower;
+// The private capture stores unexposed linear radiance and depth.
+if(View.PostVolumeUserFlags==0x56524E) return vrlGlow*GlowContribution*View.OneOverPreExposure;
