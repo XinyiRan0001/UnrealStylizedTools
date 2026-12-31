@@ -55,7 +55,7 @@
             if(I<0){I=Rows.AddDefaulted();Rows[I].M=M;Rows[I].Owner=P->GetOwner()->GetActorLabel();}
             Rows[I].Users++;
             auto* Line=Cast<UMaterialInstanceConstant>(P->GetOverlayMaterial(true,Choice.Index));
-            if(Line && Line->GetMaterial() && Line->GetMaterial()->GetPathName()==TEXT("/Game/VRL/M_VRLOutline.M_VRLOutline"))Rows[I].Lines.AddUnique(Line);
+            if(Line && Line->GetMaterial() && Line->GetMaterial()->GetPathName()==TEXT("/VRLStylized/Core/M_VRLOutline.M_VRLOutline"))Rows[I].Lines.AddUnique(Line);
         }
         bool Changed=StyleRoot!=Target || Rows.Num()!=StyleRows.Num();
         for(int I=0;I<Rows.Num() && !Changed;I++)Changed=Rows[I].M!=StyleRows[I].M || Rows[I].Users!=StyleRows[I].Users || Rows[I].Lines!=StyleRows[I].Lines;

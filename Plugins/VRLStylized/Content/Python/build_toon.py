@@ -4,7 +4,7 @@ import unreal as ue
 
 M = ue.MaterialEditingLibrary
 A = ue.EditorAssetLibrary
-folder = "/Game/VRL"
+folder = "/VRLStylized/Core"
 master = folder + "/M_VRLToon"
 instance = folder + "/MI_VRLToon"
 
@@ -112,7 +112,7 @@ float vrlWidth=max(BodySoftness,.75*length(float2(ddx(vrlDist),ddy(vrlDist))));
 if(vrlMatch) body=smoothstep(-vrlWidth,vrlWidth,vrlDist);""")
         insert('capBase*=rigRGB*toonPalette', 'if(vrlMatch && coolStyle) toonPalette=lerp(CoolColor.rgb,WarmColor.rgb,lit);')
         insert('// VRL Rig end',"""if(vrlMatch){
-    capBase=vrlBase*(rigRGB*toonPalette*lerp(DarkGrade.rgb,LightGrade.rgb,lit)+ambientTint*sky*AmbientStrength);
+    capBase=vrlBase*(rigRGB*toonPalette*lerp(DarkGrade.rgb,LightGrade.rgb,lit)+ambientTint*cleanSky*AmbientStrength);
     hairLight=0;
     debugSpec=0;
     debugRim=0;
@@ -122,6 +122,103 @@ float vrlEdge=1-saturate(dot(toonN,Parameters.CameraVector));
 float vrlBack=ThinMap.r*Transmission*saturate(-vrlNdl)*vrlEdge*vrlEdge;
 capBase+=rigRGB*vrlBase*Warmth.rgb*SkinMask.r*float(SkinAmount>.5)*(Scatter*vrlWrap+vrlBack)*(1-saturate(-paintValue));""")
     return code
+
+CAST_KEYS=('CastOrigin','CastRight','CastUp','CastForward')
+
+EXTRA_KEYS=('ExtraSettings',)+tuple('Extra'+kind+str(i) for i in range(4) for kind in ('Pos','Dir','Power'))
+
+def strip_extra(code):
+    import re
+    return re.sub(r'// Extra start\n.*?// Extra end\n','',code,flags=re.S)
+
+def extend_extra(mat,node):
+    code=strip_extra(node.get_editor_property('code'))
+    marker='float rimView='
+    assert code.count(marker)==1 and 'CastPosition' in code
+    shader=(Path(__file__).resolve().parents[2]/'Shaders/AdditionalLights.ush').read_text()
+    collection=lighting_collection(keys=RIG_KEYS+CAST_KEYS+EXTRA_KEYS)
+    pins=list(node.get_editor_property('inputs'))
+    existing={str(pin.get_editor_property('input_name')) for pin in pins}
+    nodes={}
+    for i,key in enumerate(EXTRA_KEYS):
+        if key in existing:continue
+        n=M.create_material_expression(mat,ue.MaterialExpressionCollectionParameter,-2700,18500+i*260)
+        n.set_editor_property('collection',collection)
+        n.set_editor_property('parameter_name',key)
+        pin=ue.CustomInput()
+        pin.set_editor_property('input_name',key)
+        pins.append(pin)
+        nodes[key]=n
+    if nodes:
+        node.set_editor_property('code','return float3(0,0,0);')
+        node.set_editor_property('inputs',pins)
+        for key,n in nodes.items():
+            assert M.connect_material_expressions(n,'',node,key),key
+    node.set_editor_property('code',code.replace(marker,shader+marker))
+
+def strip_cast(code):
+    import re
+    return re.sub(r'// Cast start\n.*?// Cast end\n','',code,flags=re.S)
+
+def extend_cast(mat,node):
+    path=folder+'/RT_VRLCastDepth'
+    if A.does_asset_exist(path):
+        depth=ue.load_asset(path)
+    else:
+        depth=create(path,ue.TextureRenderTarget2D,ue.TextureRenderTargetFactoryNew())
+        depth.set_editor_property('render_target_format',ue.TextureRenderTargetFormat.RTF_R32F)
+        depth.set_editor_property('size_x',1024)
+        depth.set_editor_property('size_y',1024)
+        assert A.save_loaded_asset(depth,False)
+    collection=lighting_collection(keys=RIG_KEYS+CAST_KEYS)
+    pins=list(node.get_editor_property('inputs'))
+    existing={str(pin.get_editor_property('input_name')) for pin in pins}
+    nodes={}
+    for i,key in enumerate(CAST_KEYS+('CastPosition','CastDepth')):
+        if key in existing:continue
+        if key in CAST_KEYS:
+            n=M.create_material_expression(mat,ue.MaterialExpressionCollectionParameter,-2700,16500+i*260)
+            n.set_editor_property('collection',collection)
+            n.set_editor_property('parameter_name',key)
+        elif key=='CastPosition':
+            n=M.create_material_expression(mat,ue.MaterialExpressionWorldPosition,-2700,17800)
+        else:
+            n=M.create_material_expression(mat,ue.MaterialExpressionTextureObject,-2700,18100)
+            n.set_editor_property('texture',depth)
+            n.set_editor_property('sampler_type',ue.MaterialSamplerType.SAMPLERTYPE_LINEAR_COLOR)
+        pin=ue.CustomInput()
+        pin.set_editor_property('input_name',key)
+        pins.append(pin)
+        nodes[key]=n
+    if nodes:
+        node.set_editor_property('inputs',pins)
+        for key,n in nodes.items():
+            assert M.connect_material_expressions(n,'',node,key),key
+    code=strip_cast(node.get_editor_property('code'))
+    def before(marker,block):
+        nonlocal code
+        assert code.count(marker)==1,(mat.get_name(),marker,code.count(marker))
+        code=code.replace(marker,'// Cast start\n'+block+'\n// Cast end\n'+marker)
+    shader=(Path(__file__).resolve().parents[2]/'Shaders/CastShadow.ush').read_text()
+    before('float3 L = LightWS',shader)
+    if mat.get_name()=='M_VRLBodySkin':
+        before('dist=lerp(dist,signedFace',"""float castProtect=vrlMatch?1-faceMix*(1-step(.5,FaceClean)):faceMix*step(.5,FaceClean);
+float castBand=lerp(castDiffuse,1,castProtect);
+lightBand*=castBand;
+body*=castBand;
+if(castBand<1) dist=min(dist,castBand-.5);""")
+        before('float scatterAmount=Scatter;', 'if(coolStyle) palette*=lerp(castBand,1.,faceMix);')
+        before('float3 skinRGB=', 'scatterAmount*=lerp(castVisibility,1,castProtect);')
+    else:
+        before('// VRL Hair begin','if(!vrlMatch) lit*=castDiffuse;')
+        before('float3 mapRGB=', 'if(!vrlMatch) rampCoord*=castDiffuse;')
+        before('    float slopeRamp=', 'if(!vrlMatch && castDiffuse<1) fieldRamp=min(fieldRamp,castDiffuse-.5);')
+    for marker,expr in [('debugRim=RimColor','rimWeight*=castVisibility;'),
+                        ('capBase+=rigRGB*SpecTint','specVisibility*=castVisibility;'),
+                        ('capBase+=rigRGB*fiberCloth','lightCloth*=castVisibility;'),
+                        ('hairLight=rigRGB*highlights','visibility*=castVisibility;')]:
+        before(marker,expr)
+    node.set_editor_property('code',code)
 
 def extend_surface(mat,node):
     values=dict(HairEnabled=0.,HairDirection=(0.,0.,1.),HairColor=(1.,.83,.72),
@@ -147,7 +244,7 @@ def extend_surface(mat,node):
     # Body Skin already has its own fill, palette and skin highlight.
     values.update(BaseTint=(1.,1.,1.),DarkGrade=(1.,1.,1.),LightGrade=(1.,1.,1.),
                   CoolColor=(.18,.32,.65),WarmColor=(1.,.75,.38),MaterialStyle=0.,ColorSaturation=1.,
-                  CelStrength=1. if body_skin else .8,AmbientStrength=0. if body_skin else .5,
+                  CelStrength=1. if body_skin else .8,AmbientStrength=.5,
                   SpecularStrength=0. if body_skin else .2,SpecularPower=48.,
                   TextureSimplify=0.,ColorSteps=6.,RimStrength=0.,RimPower=3.,RimColor=(.65,.8,1.))
     values.update(GlowEnabled=0.,GlowColor=(1.,1.,1.),GlowPower=2.,GlowMap='T_HairWhite',GlowContribution=1.)
@@ -223,7 +320,7 @@ def extend_surface(mat,node):
         for key,n in nodes.items():
             assert M.connect_material_expressions(n,'',node,key),key
     hair=(Path(__file__).resolve().parents[2]/'Shaders/Hair.ush').read_text(encoding='utf-8-sig')
-    code=node.get_editor_property('code')
+    code=strip_extra(strip_cast(node.get_editor_property('code')))
     if mat.get_name()=='M_VRLBodySkin' and '// Composite fringe' not in code:
         # Upgrade already generated graphs without replacing their other shading blocks.
         source=(Path(__file__).resolve().parents[2]/'Shaders/BodySkin.ush').read_text(encoding='utf-8-sig')
@@ -428,7 +525,7 @@ float scatterAmount=Scatter;''',1)
                               'saturate(lerp(coolStyle?CoolColor.rgb/max(WarmColor.rgb,.0001):shadowSide,FaceTint.rgb/(coolStyle?max(WarmColor.rgb,.0001):float3(1,1,1)),1-step(.5,FaceMatchShadow))),sdfDark')
         code=code.replace('float vrlClean=faceMix;', 'float vrlClean=faceMix*step(.5,FaceClean);')
         code=code.replace('SpecularStrength*(1-clothCoverage)*(1-faceMix);','SpecularStrength*(1-clothCoverage)*(1-faceMix*step(.5,FaceClean));')
-        code=code.replace('// VRL Rig end','''capBase=lerp(capBase,shaded*lerp(DarkGrade.rgb,LightGrade.rgb,lightBand),vrlClean);
+        code=code.replace('// VRL Rig end','''capBase=lerp(capBase,shaded*lerp(DarkGrade.rgb,LightGrade.rgb,lightBand)+vrlBase*ambientTint*cleanSky*AmbientStrength,vrlClean);
 debugRim*=1-vrlClean;
 debugSpec*=1-vrlClean;
 // VRL Rig end''',1)
@@ -437,7 +534,7 @@ debugSpec*=1-vrlClean;
         assert 'FaceRampPoint,faceMix' in code and code.count('float customFace=')==1
         assert 'capBase=lerp(capBase,shaded*' in code and 'FaceEnabled' in code
     code=body_controls(code,body_skin)
-    defaults=dict(Threshold=.25, Softness=.05, SkinAmount=0., Scatter=.18, SkinWidth=.45, Transmission=.4)
+    defaults=dict(AmbientStrength=.5, Fill=0., Threshold=.25, Softness=.05, SkinAmount=0., Scatter=.18, SkinWidth=.45, Transmission=.4)
     for expr in M.get_inputs_for_material_expression(mat,node):
         if isinstance(expr,ue.MaterialExpressionScalarParameter):
             key=str(expr.get_editor_property('parameter_name'))
@@ -450,6 +547,8 @@ debugSpec*=1-vrlClean;
             expr.set_editor_property('sampler_source',ue.SamplerSourceMode.SSM_WRAP_WORLD_GROUP_SETTINGS)
     node.set_editor_property('code',feature+normal_pass+emission+debug_pass+normals+code)
     ensure_surface_mask(mat,node)
+    extend_cast(mat,node)
+    extend_extra(mat,node)
 
 
 def extend_live(mat,custom):
@@ -458,7 +557,7 @@ def extend_live(mat,custom):
         return
     n=M.create_material_expression(mat,ue.MaterialExpressionTextureObjectParameter,-1450,20900)
     n.set_editor_property('parameter_name','FringeLive')
-    n.set_editor_property('texture',ue.load_asset('/Game/VRL/T_VRLFaceSDF'))
+    n.set_editor_property('texture',ue.load_asset('/VRLStylized/Core/T_VRLFaceSDF'))
     n.set_editor_property('sampler_type',ue.MaterialSamplerType.SAMPLERTYPE_LINEAR_COLOR)
     pin=ue.CustomInput()
     pin.set_editor_property('input_name','FringeLive')
@@ -484,7 +583,7 @@ def extend_bangs(mat,custom):
         n=M.create_material_expression(mat,cls,-1450,17800+i*260)
         n.set_editor_property('parameter_name',key)
         if val is None:
-            n.set_editor_property('texture',ue.load_asset('/Game/VRL/T_VRLFaceSDF'))
+            n.set_editor_property('texture',ue.load_asset('/VRLStylized/Core/T_VRLFaceSDF'))
             n.set_editor_property('sampler_type',ue.MaterialSamplerType.SAMPLERTYPE_LINEAR_COLOR)
         else:
             n.set_editor_property('default_value',val)
@@ -569,7 +668,7 @@ def extend_face(mat,custom):
         nodes[name]=n
     n=new(ue.MaterialExpressionTextureObjectParameter)
     n.set_editor_property('parameter_name','ProjectedSDF')
-    n.set_editor_property('texture',ue.load_asset('/Game/VRL/T_VRLFaceSDF'))
+    n.set_editor_property('texture',ue.load_asset('/VRLStylized/Core/T_VRLFaceSDF'))
     n.set_editor_property('sampler_type',ue.MaterialSamplerType.SAMPLERTYPE_LINEAR_COLOR)
     nodes['ProjectedSDF']=n
     for key in nodes:
@@ -627,6 +726,7 @@ def build(convert=False, body=False):
         raise RuntimeError("Default white texture unavailable.")
     mat = create(master, ue.Material, ue.MaterialFactoryNew())
     mat.set_editor_property("shading_model", ue.MaterialShadingModel.MSM_UNLIT)
+    mat.set_editor_property("used_with_skeletal_mesh",True)
     inputs = {}
 
     def add(name, cls):
@@ -665,7 +765,7 @@ def build(convert=False, body=False):
             inputs[key].set_editor_property("default_value", value)
         for key, value in dict(SkinAmount=0., RampStrength=1., RampStart=.44, RampPivot=.55,
                                SkinWidth=.45, Scatter=.18, Transmission=.4, LineWidth=7.9,
-                               LineFeather=.69, LineOpacity=.56, Fill=.12, KeyStrength=1.).items():
+                               LineFeather=.69, LineOpacity=.56, Fill=0., KeyStrength=1.).items():
             parameter(key, ue.MaterialExpressionScalarParameter, value)
         for key, rgb in dict(Warmth=(1,.38,.25),LineColor=(1,.7621176,.7150943)).items():
             linear = [((x+.055)/1.055)**2.4 if x>.04045 else x/12.92 for x in rgb]
@@ -708,7 +808,7 @@ def build(convert=False, body=False):
     for obj in (mat, mi):
         if not A.save_loaded_asset(obj, False):
             raise RuntimeError("Save failed for " + obj.get_name())
-    ue.log("VRL Toon created under /Game/VRL")
+    ue.log("VRL Toon created under /VRLStylized/Core")
 
 
 if __name__ == "__main__":

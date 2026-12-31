@@ -90,10 +90,14 @@ struct FVRLModelScan
                             if(!Frame->bUseAnchors && (!Sk->DoesSocketExist(Frame->LeftEye) || !Sk->DoesSocketExist(Frame->RightEye)))
                                 Add(Warning,P,TEXT("Tracked eye anchors missing. Verify the Face Frame settings."));
                         }
-                        for(int I=0;I<Bones && !Head;I++){
-                            auto Name=Sk->GetBoneName(I).ToString();
-                            if(Name.Contains(TEXT("head")) || Name.Contains(TEXT("\u982d")) || Name.Contains(TEXT("\u5934"))){
-                                Head=true;Add(Info,P,TEXT("Possible head bone: ")+Name+TEXT(". Verify before calibration."));
+                        if(!Head){
+                            auto Names=UVRLFaceFrame::AnchorNames(Sk);
+                            auto H=UVRLFaceFrame::FindAnchor(Names,TEXT("Head"));
+                            if(!H.IsNone()){
+                                Head=true;
+                                bool Eyes=!UVRLFaceFrame::FindAnchor(Names,TEXT("LeftEye")).IsNone() &&
+                                          !UVRLFaceFrame::FindAnchor(Names,TEXT("RightEye")).IsNone();
+                                Add(Info,P,TEXT("Head: ")+H.ToString()+(Eyes?TEXT(". Eye pair detected."):TEXT(". No unique eye pair. Use manual markers or socket UV regions.")));
                             }
                         }
                     }
@@ -128,11 +132,17 @@ struct FVRLModelScan
             auto* Base=M->GetMaterial();
             if(!Base || (Cast<UMaterialInstance>(M) && !Cast<UMaterialInstance>(M)->Parent))
                 Note(Error,TEXT("Missing parent material. Repair the material instance."));
-            else if(Base->GetPathName()!=TEXT("/Game/VRL/M_VRLBodySkin.M_VRLBodySkin") &&
-                    Base->GetPathName()!=TEXT("/Game/VRL/M_VRLToon.M_VRLToon") &&
-                    Base->GetPathName()!=TEXT("/Game/VRL/M_VRLToon_Auto.M_VRLToon_Auto"))
-                Note(Info,M->GetBlendMode()==BLEND_Opaque || M->GetBlendMode()==BLEND_Masked?
-                    TEXT("Use Apply Toon to enable VRL controls."):TEXT("Transparent material. Review before conversion."));
+            else if(Base->GetPathName()!=TEXT("/VRLStylized/Core/M_VRLBodySkin.M_VRLBodySkin") &&
+                    Base->GetPathName()!=TEXT("/VRLStylized/Core/M_VRLToon.M_VRLToon") &&
+                    Base->GetPathName()!=TEXT("/VRLStylized/Core/M_VRLToon_Auto.M_VRLToon_Auto"))
+            {
+                FVRLBaseInput Source;
+                if(M->GetBlendMode()!=BLEND_Opaque && M->GetBlendMode()!=BLEND_Masked)
+                    Note(Info,TEXT("Transparent material. Skipped by conversion."));
+                else if(!Source.Read(M))Note(Warning,TEXT("No supported base color input. Expose a Base Texture or Base Color parameter."));
+                else if(!Source.Compatible())Note(Warning,TEXT("Conversion requires a non-virtual sRGB Texture2D."));
+                else Note(Info,Source.Image?TEXT("Base texture detected. Ready for Toon conversion."):TEXT("Tint only. Check the base texture after conversion."));
+            }
             else{
                 if(!M->IsA<UMaterialInstanceConstant>() || M->GetName()==TEXT("MI_VRLBodySkin") || M->GetName()==TEXT("MI_VRLToon") || M->GetName()==TEXT("MI_VRLToon_Auto"))
                     Note(Info,TEXT("Use an editable Toon instance for this slot."));

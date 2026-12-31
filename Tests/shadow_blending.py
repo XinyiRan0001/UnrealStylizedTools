@@ -4,7 +4,7 @@ center=u.Vector(0,0,8500)
 sphere=sub.spawn_actor_from_class(u.StaticMeshActor,center,transient=True)
 mesh=sphere.get_component_by_class(u.StaticMeshComponent)
 mesh.set_static_mesh(u.load_asset('/Engine/BasicShapes/Sphere'))
-skin=u.load_asset('/Game/VRL/M_VRLBodySkin')
+skin=u.load_asset('/VRLStylized/Core/M_VRLBodySkin')
 w=u.get_editor_subsystem(u.UnrealEditorSubsystem).get_editor_world()
 r=u.RenderingLibrary
 
@@ -24,7 +24,7 @@ dyn=u.MaterialLibrary.create_dynamic_material_instance(w,skin)
 mesh.set_material(0,dyn)
 mesh.set_custom_primitive_data_float(17,50.)
 mesh.set_custom_primitive_data_float(20,1.)
-white=u.load_asset('/Game/VRL/T_HairWhite')
+white=u.load_asset('/VRLStylized/Core/T_HairWhite')
 plain=u.load_asset('/Engine/EngineResources/WhiteSquareTexture')
 def apply(**settings):
  for k,val in settings.items():

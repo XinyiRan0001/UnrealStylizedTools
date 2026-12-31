@@ -1,7 +1,9 @@
+#include "Settings/ProjectPackagingSettings.h"
 #include "CoreMinimal.h"
 #include "LevelEditorViewport.h"
 #include "ImageUtils.h"
 #include "Animation/AnimSequence.h"
+#include "VRLAdditivePreview.h"
 #include "Animation/Skeleton.h"
 #include "Engine/SkeletalMesh.h"
 #include "Animation/SkeletalMeshActor.h"
@@ -82,6 +84,11 @@
 #include "Framework/Docking/TabManager.h"
 
 #include "Materials/MaterialExpressionUtils.h"
+#include "Materials/MaterialExpressionConstant3Vector.h"
+#include "Materials/MaterialExpressionTextureSampleParameter.h"
+#include "Materials/MaterialExpressionMultiply.h"
+#include "Materials/MaterialExpressionVectorParameter.h"
+#include "Misc/PackageName.h"
 #include "Misc/AutomationTest.h"
 #include "VRLEnvironment.h"
 namespace VRL
@@ -91,10 +98,12 @@ static FText T(const FString& S) { return FText::FromString(S); }
 
 #include "FaceSDF.inl"
 #include "BrowPicker.inl"
+#include "BaseInput.inl"
 #include "ModelCompatibility.inl"
 #include "ToonRamp.inl"
 #include "SplitComparison.inl"
 #include "BatchMaterials.inl"
+#include "MultiModelTest.inl"
 #include "PresetStyles.inl"
 #include "ShaderPerformance.inl"
 #include "DeformationTest.inl"
@@ -190,9 +199,9 @@ class SPanelTools final : public SCompoundWidget
         if (!Target.IsValid() || !Mesh.IsValid() || !OwnsMesh() ||
             Slot >= Mesh->GetNumMaterials()) return nullptr;
         auto* MI = Cast<UMaterialInstanceConstant>(Mesh->GetMaterial(Slot));
-        if (!MI || MI->GetPathName()==TEXT("/Game/VRL/MI_VRLBodySkin.MI_VRLBodySkin") || MI->GetPathName()==TEXT("/Game/VRL/MI_VRLToon_Auto.MI_VRLToon_Auto") || MI->GetPathName()==TEXT("/Game/VRL/MI_VRLToon.MI_VRLToon")) return nullptr;
+        if (!MI || MI->GetPathName()==TEXT("/VRLStylized/Core/MI_VRLBodySkin.MI_VRLBodySkin") || MI->GetPathName()==TEXT("/VRLStylized/Core/MI_VRLToon_Auto.MI_VRLToon_Auto") || MI->GetPathName()==TEXT("/VRLStylized/Core/MI_VRLToon.MI_VRLToon")) return nullptr;
         auto* Base = MI->GetMaterial();
-        return Base && (Base->GetPathName()==TEXT("/Game/VRL/M_VRLBodySkin.M_VRLBodySkin") || Base->GetPathName()==TEXT("/Game/VRL/M_VRLToon.M_VRLToon") || Base->GetPathName()==TEXT("/Game/VRL/M_VRLToon_Auto.M_VRLToon_Auto")) ? MI : nullptr;
+        return Base && (Base->GetPathName()==TEXT("/VRLStylized/Core/M_VRLBodySkin.M_VRLBodySkin") || Base->GetPathName()==TEXT("/VRLStylized/Core/M_VRLToon.M_VRLToon") || Base->GetPathName()==TEXT("/VRLStylized/Core/M_VRLToon_Auto.M_VRLToon_Auto")) ? MI : nullptr;
     }
 
     bool OwnsMesh() const
@@ -201,59 +210,26 @@ class SPanelTools final : public SCompoundWidget
         return Target.IsValid() && Owner && (Owner==Target.Get() || Owner->IsAttachedTo(Target.Get()));
     }
 
+    static bool ModelPart(UPrimitiveComponent* P)
+    {
+        if(!IsValid(P) || P->IsEditorOnly() || P->IsVisualizationComponent() || P->GetNumMaterials()<=0)return false;
+        if(auto* Sk=Cast<USkinnedMeshComponent>(P))return Sk->GetSkinnedAsset()!=nullptr;
+        if(auto* Sm=Cast<UStaticMeshComponent>(P))return Sm->GetStaticMesh()!=nullptr;
+        return false;
+    }
     void SelectSlot(bool Next)
     {
-        Status.Empty();
-        TArray<AActor*> Actors;
-        if (Target.IsValid())
-        {
-            Target->GetAttachedActors(Actors,true,true);
-            Actors.Insert(Target.Get(),0);
-        }
-        UPrimitiveComponent* First=nullptr;
-        int32 Count=0, Index=0;
-        for (auto* Actor : Actors)
-        {
-            if (!IsValid(Actor)) continue;
-            TInlineComponentArray<UPrimitiveComponent*> Parts(Actor);
-            for (auto* Part : Parts)
-            {
-                if (!IsValid(Part) || (!Part->IsA<UStaticMeshComponent>() && !Part->IsA<USkinnedMeshComponent>())) continue;
-                if (!First) First=Part;
-                const int32 Num=Part->GetNumMaterials();
-                if (Next && Part==Mesh.Get() && Slot<Num) Index=Count+Slot+1;
-                Count+=Num;
-            }
-        }
-        Mesh=First;
-        Slot=0;
-        if (!Count)
-        {
-            Status=First?TEXT("Mesh found, but no material slots. Check its mesh asset in Details."):
-                TEXT("No static or skinned mesh found on this actor or its children.");
+        auto All=Choices();
+        if(All.IsEmpty()){
+            Mesh.Reset();Slot=0;
+            Status=TEXT("No usable mesh slots. Choose a character root or use Parent model.");
             return;
         }
-        Index%=Count;
-        Status=FString::Printf(TEXT("Material %d of %d. Apply Toon to enable shading controls."),Index+1,Count);
-        for (auto* Actor : Actors)
-        {
-            if (!IsValid(Actor)) continue;
-            TInlineComponentArray<UPrimitiveComponent*> Parts(Actor);
-            for (auto* Part : Parts)
-            {
-                if (!IsValid(Part) || (!Part->IsA<UStaticMeshComponent>() && !Part->IsA<USkinnedMeshComponent>())) continue;
-                if (Index<Part->GetNumMaterials())
-                {
-                    Mesh=Part;
-                    Slot=Index;
-                    if (Current()) Status=FString::Printf(TEXT("%d slots | Toon controls active"),Count);
-                    return;
-                }
-                Index-=Part->GetNumMaterials();
-            }
-        }
+        int32 Index=All.IndexOfByPredicate([this](const auto& Item){return Item.Part==Mesh && Item.Index==Slot;});
+        Index=Next?(Index+1)%All.Num():0;
+        Mesh=All[Index].Part;Slot=All[Index].Index;
+        Status=FString::Printf(TEXT("%d slots | %s"),All.Num(),Current()?TEXT("Toon controls active"):TEXT("Select a slot or apply Toon."));
     }
-
     void UseSelected()
     {
         auto* System=GEditor->GetEditorSubsystem<UEditorActorSubsystem>();
@@ -296,8 +272,7 @@ class SPanelTools final : public SCompoundWidget
         TArray<UMeshComponent*> Parts;
         for(auto* A:Actors)if(IsValid(A)){
             TInlineComponentArray<UMeshComponent*> Components(A);
-            for(auto* P:Components)if(IsValid(P) && !P->IsEditorOnly() && !P->IsVisualizationComponent() &&
-                (P->IsA<UStaticMeshComponent>() || P->IsA<USkinnedMeshComponent>()))Parts.Add(P);
+            for(auto* P:Components)if(ModelPart(P))Parts.AddUnique(P);
         }
         if(Parts.IsEmpty()){Status=TEXT("Select one or more model roots in the Outliner.");return;}
         Preview(0);ScanTarget.Reset();
@@ -346,7 +321,7 @@ class SPanelTools final : public SCompoundWidget
     {
         auto* P=OutlineMesh();
         auto* MI=P?Cast<UMaterialInstanceConstant>(P->GetOverlayMaterial(true,Slot)):nullptr;
-        return MI && MI->GetMaterial() && MI->GetMaterial()->GetPathName()==TEXT("/Game/VRL/M_VRLOutline.M_VRLOutline")?MI:nullptr;
+        return MI && MI->GetMaterial() && MI->GetMaterial()->GetPathName()==TEXT("/VRLStylized/Core/M_VRLOutline.M_VRLOutline")?MI:nullptr;
     }
     UMaterialInstanceConstant* Edited(FName K) const
     {
@@ -366,7 +341,7 @@ class SPanelTools final : public SCompoundWidget
             P->GetMaterialSlotsOverlayMaterial(Existing);
             if (P->GetOverlayMaterial() || P->GetOverlayMaterial(true,Slot) || (Existing.IsValidIndex(Slot) && Existing[Slot]))
             {Status=TEXT("Existing overlay preserved. Choose another slot.");return;}
-            auto* Base=LoadObject<UMaterial>(nullptr,TEXT("/Game/VRL/M_VRLOutline.M_VRLOutline"));
+            auto* Base=LoadObject<UMaterial>(nullptr,TEXT("/VRLStylized/Core/M_VRLOutline.M_VRLOutline"));
             if(!Base){Status=TEXT("Run build_outline.py first.");return;}
             if (Test)
             {
@@ -556,7 +531,8 @@ class SPanelTools final : public SCompoundWidget
         M->Modify();M->SetTextureParameterValueEditorOnly(FMaterialParameterInfo(TEXT("Albedo")),Tex);
         M->PostEditChange();GEditor->RedrawLevelEditingViewports();Status.Empty();
     }
-    void SocketPreset()
+#if WITH_DEV_AUTOMATION_TESTS
+    void SampleAtlasForTest()
     {
         if (!IsBody()) { Status=TEXT("Choose the Body Skin material on the head mesh.");return; }
         FScopedTransaction Tx(T(TEXT("Set Unity socket UV regions")));
@@ -574,6 +550,7 @@ class SPanelTools final : public SCompoundWidget
         Preview(0);
         Status=TEXT("Socket lighting enabled. Preview the mask to check both islands.");
     }
+#endif
     void EyePreview(int32 Mode)
     {
         if(!IsBody()) {Status=TEXT("Choose the Body Skin slot on the head.");return;}
@@ -590,9 +567,14 @@ class SPanelTools final : public SCompoundWidget
         AnchorMesh=Mesh;
         for(auto& Marker:Markers)Marker.Reset();
         auto* Frame=FaceFrame();
-        Anchors[0]=Frame?Frame->HeadBone:FName(TEXT("Head"));
-        Anchors[1]=Frame?Frame->LeftEye:FName(TEXT("Eye_L"));
-        Anchors[2]=Frame?Frame->RightEye:FName(TEXT("Eye_R"));
+        auto* Sk=Cast<USkeletalMeshComponent>(Mesh.Get());
+        auto Names=UVRLFaceFrame::AnchorNames(Sk);
+        auto Suggest=[&](FName Existing,FName Role){
+            return Sk && !Existing.IsNone() && Sk->DoesSocketExist(Existing)?Existing:UVRLFaceFrame::FindAnchor(Names,Role);
+        };
+        Anchors[0]=Suggest(Frame?Frame->HeadBone:NAME_None,TEXT("Head"));
+        Anchors[1]=Suggest(Frame?Frame->LeftEye:NAME_None,TEXT("LeftEye"));
+        Anchors[2]=Suggest(Frame?Frame->RightEye:NAME_None,TEXT("RightEye"));
     }
     TSharedRef<SWidget> AnchorMenu(int I){
         SyncAnchors();
@@ -720,7 +702,7 @@ class SPanelTools final : public SCompoundWidget
         }
         Frame->Modify();
         if(!Frame->Detect())
-        {Status=TEXT("Set Head Bone, Left Eye and Right Eye in the actor's VRL Face Frame component, then retry.");return;}
+        {Status=TEXT("Choose a head and two distinct eye anchors, or use the two socket UV regions. Then calibrate manually.");return;}
         Current()->Modify();
         Current()->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(TEXT("FaceEnabled")),1.f);
         Current()->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(TEXT("FaceWeight")),1.f);
@@ -814,7 +796,7 @@ class SPanelTools final : public SCompoundWidget
             Status=TEXT("Pin the head and calibrate Body Skin first.");return;
         }
         if(!Parts.Num()){Status=TEXT("Select a bangs material first.");return;}
-        auto* Caster=LoadObject<UMaterialInterface>(nullptr,TEXT("/Game/VRL/M_VRLHairCaster.M_VRLHairCaster"));
+        auto* Caster=LoadObject<UMaterialInterface>(nullptr,TEXT("/VRLStylized/Core/M_VRLHairCaster.M_VRLHairCaster"));
         if(!Caster){Status=TEXT("Missing M_VRLHairCaster. Run build_hair_caster.py.");return;}
         auto* MI=Current();
         UTexture* Input=nullptr;
@@ -944,7 +926,7 @@ class SPanelTools final : public SCompoundWidget
         Frame->HairMaterial=BangsMaterial();
         Frame->HairSource=Parts[0].Mesh;
         Frame->HairSlot=Slot;
-        Frame->CasterMaterial=LoadObject<UMaterialInterface>(nullptr,TEXT("/Game/VRL/M_VRLHairCaster.M_VRLHairCaster"));
+        Frame->CasterMaterial=LoadObject<UMaterialInterface>(nullptr,TEXT("/VRLStylized/Core/M_VRLHairCaster.M_VRLHairCaster"));
         MI->Modify();
         MI->SetTextureParameterValueEditorOnly(FMaterialParameterInfo(TEXT("FringeMap")),Mask);
         MI->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(TEXT("FringeEnabled")),1);
@@ -1068,7 +1050,7 @@ class SPanelTools final : public SCompoundWidget
     }
     void AssignFaceSDF(UTexture2D* Tex){
         if(!IsBody()){Status=TEXT("Select a Body Skin material instance first.");return;}
-        if(!Tex)Tex=LoadObject<UTexture2D>(nullptr,TEXT("/Game/VRL/T_VRLFaceSDF.T_VRLFaceSDF"));
+        if(!Tex)Tex=LoadObject<UTexture2D>(nullptr,TEXT("/VRLStylized/Core/T_VRLFaceSDF.T_VRLFaceSDF"));
         if(!Tex || Tex->SRGB || Tex->VirtualTextureStreaming || MaterialExpressionUtils::GetSamplerTypeForTexture(Tex)!=SAMPLERTYPE_LinearColor){
             Status=TEXT("Use a linear color texture with sRGB and virtual streaming off.");return;
         }
@@ -1222,7 +1204,7 @@ class SPanelTools final : public SCompoundWidget
         if(Picked) Tex=Picked;
         else if(!Sample.IsEmpty()){
             const FString Name=Mask?TEXT("T_HairWhite"):FString(TEXT("T_MatCap"))+Sample;
-            Tex=LoadObject<UTexture2D>(nullptr,*(TEXT("/Game/VRL/")+Name+TEXT(".")+Name));
+            Tex=LoadObject<UTexture2D>(nullptr,*(TEXT("/VRLStylized/Core/")+Name+TEXT(".")+Name));
         }else{
             TArray<FAssetData> Assets;
             FModuleManager::LoadModuleChecked<FContentBrowserModule>("ContentBrowser").Get().GetSelectedAssets(Assets);
@@ -1266,7 +1248,7 @@ class SPanelTools final : public SCompoundWidget
             FAssetRegistryModule::AssetCreated(Tex);
             Tex->MarkPackageDirty();
         }else if(Clear){
-            Tex=LoadObject<UTexture2D>(nullptr,Flow?TEXT("/Game/VRL/T_HairNeutral.T_HairNeutral"):TEXT("/Game/VRL/T_HairWhite.T_HairWhite"));
+            Tex=LoadObject<UTexture2D>(nullptr,Flow?TEXT("/VRLStylized/Core/T_HairNeutral.T_HairNeutral"):TEXT("/VRLStylized/Core/T_HairWhite.T_HairWhite"));
         }else{
             TArray<FAssetData> SelectedTextures;
             FModuleManager::LoadModuleChecked<FContentBrowserModule>("ContentBrowser").Get().GetSelectedAssets(SelectedTextures);
@@ -1341,7 +1323,7 @@ public:
     }
     void SetGlobalDebug(int32 Index){
         if(DebugMesh.IsValid()) Preview(0);
-        if(!DebugCollection.IsValid()) DebugCollection=LoadObject<UMaterialParameterCollection>(nullptr,TEXT("/Game/VRL/MPC_VRLDebug.MPC_VRLDebug"));
+        if(!DebugCollection.IsValid()) DebugCollection=LoadObject<UMaterialParameterCollection>(nullptr,TEXT("/VRLStylized/Core/MPC_VRLDebug.MPC_VRLDebug"));
         if(!DebugCollection.IsValid()){ Status=TEXT("Missing MPC_VRLDebug. Rebuild the Toon masters.");return; }
         ViewIndex=Index;
         SyncView(0);
@@ -1384,7 +1366,7 @@ public:
             if (!IsValid(A)) continue;
             TInlineComponentArray<UPrimitiveComponent*> Parts(A);
             for (auto* P:Parts)
-                if (IsValid(P) && (P->IsA<UStaticMeshComponent>() || P->IsA<USkinnedMeshComponent>()))
+                if (ModelPart(P))
                     for(int32 I=0;I<P->GetNumMaterials();++I) List.Add(FChoice{P,I});
         }
         return List;
@@ -1485,6 +1467,17 @@ public:
         Header->AddSlot().AutoHeight()[SNew(SHorizontalBox)
             +SHorizontalBox::Slot().Padding(1)[SNew(SButton).Text(T(TEXT("Use selected model"))).HAlign(HAlign_Center)
                 .OnClicked_Lambda([this](){Preview(0);UseSelected();Pinned=Target.IsValid();return FReply::Handled();})]
+            +SHorizontalBox::Slot().Padding(1)[SNew(SButton).Text(T(TEXT("Parent model"))).HAlign(HAlign_Center)
+                .ToolTipText(T(TEXT("Include sibling parts by moving up one attached actor. Keep the current slot.")))
+                .IsEnabled_Lambda([this](){return Target.IsValid() && Target->GetAttachParentActor();})
+                .OnClicked_Lambda([this](){
+                    if(auto* Parent=Target.IsValid()?Target->GetAttachParentActor():nullptr){
+                        Preview(0);Target=Parent;Pinned=true;ScanTarget.Reset();
+                        if(!OwnsMesh() || !ModelPart(Mesh.Get()))SelectSlot(false);
+                        Status=FString::Printf(TEXT("%s | %d material slots. Check the target before applying changes."),*Parent->GetActorLabel(),Choices().Num());
+                    }
+                    return FReply::Handled();
+                })]
             +SHorizontalBox::Slot().Padding(1)[SNew(SButton).Text(T(TEXT("Clear target"))).HAlign(HAlign_Center)
                 .OnClicked_Lambda([this](){Preview(0);Pinned=false;Target.Reset();Mesh.Reset();Status.Empty();return FReply::Handled();})]];
         Header->AddSlot().AutoHeight().Padding(2)[SNew(STextBlock).AutoWrapText(true).Text_Lambda([this](){
@@ -1513,9 +1506,46 @@ public:
                 [SNew(STextBlock).Text(T(TEXT("Favorites")))]]
             +SHorizontalBox::Slot().AutoWidth()[SNew(SButton).Text(T(TEXT("Reset"))).OnClicked_Lambda([this](){Navigate(0);return FReply::Handled();})]];
         auto Box=SNew(SVerticalBox);
-        auto Section=[this,Sections,&Box](int32 I,FString Name,FString Keywords,bool Open=true){
+        TArray<int32> SectionOrder;
+        auto Section=[this,Sections,&Box,&SectionOrder](int32 I,FString Name,FString Keywords,bool Open=true){
             Box=SNew(SVerticalBox);
-            Sections->AddSlot().AutoHeight().Padding(0,5)[SNew(SExpandableArea).InitiallyCollapsed(!Open)
+            // Unity ToolkitNavigation order, keeping related Unreal controls adjacent.
+            static const TMap<FString,int32> Order={
+                {TEXT("1:Material Preview"),0},
+                {TEXT("1:Base Shading"),1},
+                {TEXT("1:Shadow Mask"),2},
+                {TEXT("1:Normal Editing"),3},
+                {TEXT("1:Shadows & Boundary"),4},
+                {TEXT("1:Emission"),5},
+                {TEXT("1:Stylized Specular"),6},
+                {TEXT("1:Skin Shading"),7},
+                {TEXT("1:Artistic Skin"),8},
+                {TEXT("1:Cloth Shading"),9},
+                {TEXT("1:Hair Transparency"),10},
+                {TEXT("1:Hair Shading"),11},
+                {TEXT("1:MatCap"),12},
+                {TEXT("1:Rim Light"),13},
+                {TEXT("1:Outline"),14},
+                {TEXT("2:Eye Socket Lighting"),0},
+                {TEXT("2:Socket UV Regions"),1},
+                {TEXT("2:Face shading"),2},
+                {TEXT("2:Bangs Shadow"),3},
+                {TEXT("2:Dynamic Hair Shadow"),4},
+                {TEXT("2:Animation-driven outlines"),5},
+                {TEXT("4:Rendering Debug View"),0},
+                {TEXT("4:Hair Transparency"),1},
+                {TEXT("4:Contact Shadow"),2},
+                {TEXT("4:Stylized Color Grading"),3},
+                {TEXT("4:Stylized Bloom"),4},
+                {TEXT("4:Screen Space Rim Light"),5},
+                {TEXT("4:Inner Outline"),6},
+            };
+            const int32* Rank=Order.Find(FString::FromInt(I)+TEXT(":")+Name);
+            const int32 SortKey=I*100+(Rank?*Rank:90);
+            int32 At=0;
+            while(At<SectionOrder.Num() && SectionOrder[At]<=SortKey)++At;
+            SectionOrder.Insert(SortKey,At);
+            Sections->InsertSlot(At).AutoHeight().Padding(0,5)[SNew(SExpandableArea).InitiallyCollapsed(!Open)
                 .Visibility_Lambda([this,I,Name,Keywords](){
                     bool Show=Query.IsEmpty()?(Favorites || Page==I):(Name+TEXT(" ")+Keywords).Contains(Query);
                     return Show && (!Favorites || Favorite(Name)) ? EVisibility::Visible:EVisibility::Collapsed;
@@ -1664,11 +1694,11 @@ public:
                     .OnClicked_Lambda([this,Key,I](){Write(Key,-1,I);if(Inner.IsValid() && Key==TEXT("BrowRole"))Inner->Refresh();return FReply::Handled();})];
             }
         };
-        Section(1,TEXT("Material Preview"),TEXT("final shadow mask edited normals normal mask"));
+        Section(1,TEXT("Material Preview"),TEXT("final shadow mask edited normals normal mask"),false);
         BrowOptions(TEXT("ArtPreview"),TEXT("Material Preview"),{TEXT("Final"),TEXT("Shadow Mask"),TEXT("Edited Normals"),TEXT("Normal Mask")});
         Box->AddSlot().AutoHeight()[SNew(STextBlock).AutoWrapText(true).Text(T(TEXT("Preview is active on this material. Return to Final before saving or switching materials.")))
             .Visibility_Lambda([this](){return Read(TEXT("ArtPreview"),-1)>.5f?EVisibility::Visible:EVisibility::Collapsed;})];
-        Section(1,TEXT("Base Shading"),TEXT("base texture color tint cool warm saturation lighting culling alpha clipping simplification steps"));
+        Section(1,TEXT("Base Shading"),TEXT("base texture color tint cool warm saturation lighting ambient environment sky culling alpha clipping simplification steps"));
         Help(TEXT("Edits affect the displayed material instance. Ctrl+Z undoes changes."));
         Box->AddSlot().AutoHeight().Padding(2,3)[SNew(SHorizontalBox)
             +SHorizontalBox::Slot().VAlign(VAlign_Center)[SNew(STextBlock).Text(T(TEXT("Base texture")))]
@@ -1698,6 +1728,7 @@ public:
         }
         Box->AddSlot().AutoHeight()[SNew(STextBlock).Font(FCoreStyle::GetDefaultFontStyle("Bold",10)).Text(T(TEXT("Lighting")))];
         Field(TEXT("Environment fill"),TEXT("AmbientStrength"),0,2);
+        Help(TEXT("Uses the level Sky Light. Start at 0.5 or set to 0 to disable. Clean face and Match Face use uniform fill. Other surfaces follow their normals."));
         Field(TEXT("Highlight strength"),TEXT("SpecularStrength"),0,2);
         Field(TEXT("Highlight tightness"),TEXT("SpecularPower"),4,128);
         Field(TEXT("Cel shading strength"),TEXT("CelStrength"),0,1);
@@ -1950,7 +1981,7 @@ public:
         Field(TEXT("Ring Motion"),TEXT("HairRingFollow"),0,1);
         Help(TEXT("4   Highlight Mask (R)\nWhite reveals all three bands. Black hides them."));
         HairMap(false);
-        Section(1,TEXT("Artistic Skin"),TEXT("artistic skin soft toon hard cel color override steps"));
+        Section(1,TEXT("Artistic Skin"),TEXT("artistic skin soft toon hard cel color override steps"),false);
         Help(TEXT("Body Skin only. Soft Toon keeps the original ramp. Artistic Skin separates lit and shadow colors. Steps 0 or 1 gives a continuous transition."));
         auto Modes=SNew(SHorizontalBox);
         Box->AddSlot().AutoHeight()[Modes];
@@ -2278,8 +2309,8 @@ public:
         Button(TEXT("Preview Hair Shadow"),[this](){if(IsBody()) Preview(12);});
         Button(TEXT("Final"),[this](){Preview(0);});
         Section(2,TEXT("Eye Socket Lighting"),TEXT("eyes socket shadow lid pupil projection cast color line angle mirror rotation"));
-        Help(TEXT("Select the head's Body Skin slot. The Unity preset sets both UV regions and enables fill for the original atlas. Other layouts: set UV regions below. Eye textures stay untouched."));
-        Button(TEXT("Use Unity Socket UVs + Enable"),[this](){SocketPreset();});
+        Help(TEXT("Pick the two socket islands on this face material in UV0. Check Socket Mask before raising Socket Fill. Separate eyeballs do not need a socket atlas."));
+        Button(TEXT("Open UV Region Picker"),[this](){OpenRegionPicker(true);});
         Field(TEXT("Socket Fill"),TEXT("SocketFill"),0,1,-1,true);
         Swatch(TEXT("Socket Base Color"),TEXT("SocketColor"));
         Swatch(TEXT("Socket Shadow Color"),TEXT("SocketShadowColor"));
@@ -2400,7 +2431,7 @@ public:
         Field(TEXT("Shadow strength"),TEXT("FaceWeight"),0,1);
         Field(TEXT("Shadow offset"),TEXT("FaceOffset"),-.5f,.5f);
         Field(TEXT("Vertical Influence"),TEXT("VerticalInfluence"),0,1);
-        Section(3,TEXT("Stylized Lighting Controller"),TEXT("key directional sun fill rim studio daylight sunset night"));
+        Section(3,TEXT("Stylized Lighting Controller"),TEXT("key directional sun fill rim studio daylight sunset night real-time cast shadow depth bias"));
         FDetailsViewArgs LightArgs;
         LightArgs.bAllowSearch=false;
         LightArgs.bShowOptions=false;
@@ -2440,12 +2471,22 @@ public:
         for(int32 I=0;I<4;++I)
             RigRow->AddSlot().FillWidth(1).Padding(1)[SNew(SButton).Text(T(RigNames[I])).HAlign(HAlign_Center)
                 .OnClicked_Lambda([this,I](){LightingAction(I);return FReply::Handled();})];
+        Button(TEXT("Focus Cast Shadow on Target"),[this](){
+            auto* Rig=LightingRig.Get();
+            if(!Rig || !Target.IsValid() || GEditor->PlayWorld){Status=TEXT("Choose a character root and add a Lighting Controller first.");return;}
+            FScopedTransaction Tx(T(TEXT("Focus real-time cast shadow")));
+            Rig->Modify();Rig->ShadowFocus=Target.Get();Rig->bRealTimeCastShadow=true;
+            Rig->Refresh();GEditor->RedrawLevelEditingViewports();
+            Status=TEXT("Shadow focus: ")+Target->GetActorLabel()+TEXT(". Save the level to keep this binding.");
+        });
+        Help(TEXT("Real-time Cast Shadow uses one directional depth capture. Enable Cast Shadows on the key and caster. Set Shadow Strength under Key Light. Keep Capture Width around the character and raise Depth Bias if the surface shadows itself. Clean Face and Match Face protect their regions."));
+        Box->AddSlot().AutoHeight()[SNew(STextBlock).AutoWrapText(true).Text(FText::FromString(TEXT("Additional Lights — Up to four visible Point, Spot or other Directional Lights contribute automatically. Adjust their color, intensity and range in the level. Only the key casts real-time shadows on Toon materials.")))];
         Box->AddSlot().AutoHeight()[LightingDetails.ToSharedRef()];
         Button(TEXT("Restore Original Key"),[this](){LightingAction(-1);});
         Help(TEXT("Yaw offsets follow the key. Elevation is measured from the horizon. Width follows surface normals. For pixel width use Rendering > Screen Space Rim Light. Restore Original Key keeps the current fill and rim."));
         Box=LightParent;
         Section(3,TEXT("Material Lighting"),TEXT("key xyz copy snapshot"));
-        Help(TEXT("Light XYZ applies when no scene lighting controller is active. Copy takes a snapshot. Key Strength and Ambient Fill remain local to Body Skin."));
+        Help(TEXT("Light XYZ applies when no scene lighting controller is active. Copy takes a snapshot. Ambient Fill adds a flat Body Skin offset. Leave it at 0 for sky lighting alone."));
         Button(TEXT("Copy Selected Directional Light"),[this](){CopyLight();});
         Field(TEXT("Light X"),TEXT("LightWS"),-1,1,0);
         Field(TEXT("Light Y"),TEXT("LightWS"),-1,1,1);
@@ -2741,7 +2782,9 @@ public:
                 Pick(Choice);
                 if(!IsBody()) continue;
                 BindFace();
-                SocketPreset();
+#if WITH_DEV_AUTOMATION_TESTS
+                SampleAtlasForTest();
+#endif
                 UE_LOG(LogTemp,Display,TEXT("VRLEye %s"),*Status);
                 EyePreview(9);
                 break;
@@ -2806,6 +2849,12 @@ class FEditorModule final : public IModuleInterface
 public:
     void StartupModule() override
     {
+        // Include soft-loaded rendering assets without modifying the host project settings on disk.
+        if(IsRunningCookCommandlet()){
+            auto& Paths=GetMutableDefault<UProjectPackagingSettings>()->DirectoriesToAlwaysCook;
+            if(!Paths.ContainsByPredicate([](const FDirectoryPath& P){return P.Path==TEXT("/VRLStylized/Core");}))
+                Paths.AddDefaulted_GetRef().Path=TEXT("/VRLStylized/Core");
+        }
         if (IsRunningCommandlet()) return;
         FGlobalTabmanager::Get()->RegisterNomadTabSpawner(TabId,FOnSpawnTab::CreateRaw(this,&FEditorModule::Spawn))
             .SetDisplayName(T(TEXT("VRL Stylized Tools"))).SetMenuType(ETabSpawnerMenuType::Hidden);

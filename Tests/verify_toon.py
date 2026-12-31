@@ -2,8 +2,8 @@ import unreal as ue
 
 M = ue.MaterialEditingLibrary
 R = ue.RenderingLibrary
-mat = ue.load_asset('/Game/VRL/M_VRLToon')
-mi = ue.load_asset('/Game/VRL/MI_VRLToon')
+mat = ue.load_asset('/VRLStylized/Core/M_VRLToon')
+mi = ue.load_asset('/VRLStylized/Core/MI_VRLToon')
 assert mi.get_editor_property('parent') == mat
 assert mat.get_editor_property('shading_model') == ue.MaterialShadingModel.MSM_UNLIT
 assert set(map(str,M.get_scalar_parameter_names(mat))) >= {'Threshold','Softness','FaceWeight','FaceOffset','VerticalInfluence'}

@@ -1,6 +1,6 @@
 import unreal as u
 for name in ['M_VRLBodySkin','M_VRLToon','M_VRLToon_Auto']:
- mat=u.load_asset('/Game/VRL/'+name)
+ mat=u.load_asset('/VRLStylized/Core/'+name)
  lib=u.MaterialEditingLibrary
  assert {'SkinMask','ThinMap'} <= set(map(str,lib.get_texture_parameter_names(mat)))
  for key,val in dict(BodyShading=0,BodySoftness=.09,Threshold=.25,Softness=.05,SkinAmount=0,Scatter=.18,SkinWidth=.45,Transmission=.4).items():
@@ -10,7 +10,7 @@ center=u.Vector(0,0,8500)
 sphere=sub.spawn_actor_from_class(u.StaticMeshActor,center,transient=True)
 mesh=sphere.get_component_by_class(u.StaticMeshComponent)
 mesh.set_static_mesh(u.load_asset('/Engine/BasicShapes/Sphere'))
-skin=u.load_asset('/Game/VRL/M_VRLBodySkin')
+skin=u.load_asset('/VRLStylized/Core/M_VRLBodySkin')
 w=u.get_editor_subsystem(u.UnrealEditorSubsystem).get_editor_world()
 r=u.RenderingLibrary
 
@@ -30,7 +30,7 @@ dyn=u.MaterialLibrary.create_dynamic_material_instance(w,skin)
 mesh.set_material(0,dyn)
 mesh.set_custom_primitive_data_float(17,50.)
 mesh.set_custom_primitive_data_float(20,1.)
-white=u.load_asset('/Game/VRL/T_HairWhite')
+white=u.load_asset('/VRLStylized/Core/T_HairWhite')
 plain=u.load_asset('/Engine/EngineResources/WhiteSquareTexture')
 def apply(**settings):
  for k,val in settings.items():

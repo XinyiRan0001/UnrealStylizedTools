@@ -3,8 +3,8 @@ static constexpr const TCHAR* SourceKey=TEXT("VRL.OriginalMaterial");
 static bool IsToonSurface(UMaterialInterface* M){
     if(!M || !M->GetMaterial())return false;
     const FString Path=M->GetMaterial()->GetPathName();
-    return Path==TEXT("/Game/VRL/M_VRLBodySkin.M_VRLBodySkin") ||
-        Path==TEXT("/Game/VRL/M_VRLToon.M_VRLToon") || Path==TEXT("/Game/VRL/M_VRLToon_Auto.M_VRLToon_Auto");
+    return Path==TEXT("/VRLStylized/Core/M_VRLBodySkin.M_VRLBodySkin") ||
+        Path==TEXT("/VRLStylized/Core/M_VRLToon.M_VRLToon") || Path==TEXT("/VRLStylized/Core/M_VRLToon_Auto.M_VRLToon_Auto");
 }
 static FString RecordedSource(UMaterialInterface* M){
     return M->GetPackage()->GetMetaData().GetValue(M,SourceKey);
@@ -85,7 +85,7 @@ struct FSplitLightScope {
         Rotation=Sun->GetComponentQuat();
         const FVector Axis=FRotator(Elevation,Yaw,0).Vector();
         Sun->SetWorldRotation(FRotator(-Elevation,Yaw+180,Rotation.Rotator().Roll));
-        if(auto* Collection=LoadObject<UMaterialParameterCollection>(nullptr,TEXT("/Game/VRL/MPC_VRLLighting.MPC_VRLLighting"))){
+        if(auto* Collection=LoadObject<UMaterialParameterCollection>(nullptr,TEXT("/VRLStylized/Core/MPC_VRLLighting.MPC_VRLLighting"))){
             auto* Instance=Key->GetWorld()->GetParameterCollectionInstance(Collection);
             if(Instance && Instance->GetVectorParameterValue(TEXT("RigDirection"),OldDir) && Instance->GetVectorParameterValue(TEXT("RigKey"),OldKey)){
                 Rig=Instance;
@@ -112,6 +112,7 @@ class SVRLSplitImage final: public SLeafWidget {
     TStrongObjectPtr<USceneCaptureComponent2D> PreviewCapture;
     int32 TestFrames=0;
     TArray<FTransform> TestBones;
+    TMap<USkeletalMeshComponent*,TArray<FVector3f>> TestPoints;
     float TestTime=0;
     TWeakObjectPtr<AActor> Target;
     TWeakObjectPtr<UCameraComponent> Camera;
@@ -163,7 +164,7 @@ class SVRLSplitImage final: public SLeafWidget {
         int32 Recorded=0,Defaults=0,Missing=0;
         FString Warning;
         if(Shadow){
-            if(auto* Debug=FindObject<UMaterialParameterCollection>(nullptr,TEXT("/Game/VRL/MPC_VRLDebug.MPC_VRLDebug"))){
+            if(auto* Debug=FindObject<UMaterialParameterCollection>(nullptr,TEXT("/VRLStylized/Core/MPC_VRLDebug.MPC_VRLDebug"))){
                 FLinearColor Settings;
                 if(World->GetParameterCollectionInstance(Debug)->GetVectorParameterValue(TEXT("VRLDebugSettings"),Settings) && Settings.R>.5f)
                     Warning=TEXT("Return Rendering Debug View to Final first.");
@@ -272,8 +273,37 @@ class SVRLSplitImage final: public SLeafWidget {
             TArray<FTransform> Bones;
             int32 Synced=0;
             for(auto& P:Anim.Copies){
+                if(P.Follow){
+                    if(P.Mesh->LeaderPoseComponent.Get()==Anim.Copies[0].Mesh.Get())++Synced;
+                    continue;
+                }
                 Bones.Append(P.Mesh->GetComponentSpaceTransforms());
-                if(FMath::IsNearlyEqual(P.Mesh->GetPosition(),Anim.Time,.001f))++Synced;
+                auto* Layer=Cast<UVRLAdditivePreview>(P.Mesh->GetAnimInstance());
+                if(FMath::IsNearlyEqual(Layer?Layer->SampleTime:P.Mesh->GetPosition(),Anim.Time,.001f))++Synced;
+            }
+            if(FParse::Param(FCommandLine::Get(),TEXT("VRLPartTest"))){
+                for(auto& P:Anim.Copies){
+                    auto* Part=P.Mesh.Get();
+                    auto* Data=Part->GetSkeletalMeshRenderData();
+                    if(!Data || !Data->LODRenderData.Num())continue;
+                    auto& Lod=Data->LODRenderData[0];
+                    auto* Skin=Part->GetSkinWeightBuffer(0);
+                    if(!Skin || !Skin->GetDataVertexBuffer()->GetWeightData() || !Lod.StaticVertexBuffers.PositionVertexBuffer.GetVertexData())continue;
+                    TArray<FMatrix44f> Matrices;
+                    Part->GetCurrentRefToLocalMatrices(Matrices,0);
+                    if(!Matrices.Num())continue;
+                    TArray<FVector3f> Points;
+                    USkinnedMeshComponent::ComputeSkinnedPositions(Part,Points,Matrices,Lod,*Skin);
+                    auto& Prev=TestPoints.FindOrAdd(Part);
+                    float Delta=0;
+                    if(Prev.Num()==Points.Num())for(int32 i=0;i<Points.Num();++i)Delta=FMath::Max(Delta,(Points[i]-Prev[i]).Size());
+                    Prev=MoveTemp(Points);
+                    UE_LOG(LogTemp,Display,TEXT("VRLPart step=%d mesh=%s linked=%d vertices=%d delta=%.5f"),TestFrames,*P.Source->GetOwner()->GetActorLabel(),P.Follow,Prev.Num(),Delta);
+                }
+                for(auto& F:Anim.Frames){
+                    auto* Link=F.Copy.Get();
+                    UE_LOG(LogTemp,Display,TEXT("VRLPart camera=%s eye=%s source=%s offset=%s"),*ViewInfo.Location.ToString(),*Link->Target->GetSocketLocation(Link->LeftEye).ToString(),*F.Source->Target->GetSocketLocation(Link->LeftEye).ToString(),*Anim.StartOffset.GetValue().ToString());
+                }
             }
             int32 Moved=0;
             if(Bones.Num()==TestBones.Num())for(int32 I=0;I<Bones.Num();++I)if(!Bones[I].Equals(TestBones[I],.0001f))++Moved;
@@ -358,12 +388,23 @@ public:
     }
     AActor* ModelRoot()const{return Target.Get();}
     void SetRoot(AActor* Actor){
+        Actor=FClipPreview::CharacterRoot(Actor);
         Pose.Release();FaceCopies.Reset();Target=Actor;Ready=false;ResetLight();ChangeRoot(Actor);
         if(FParse::Param(FCommandLine::Get(),TEXT("VRLShadowTest"))){
             Shadow=true;OverrideKey=Spin=true;Yaw=-63;Elevation=32;
             FString TestClip;
             if(FParse::Value(FCommandLine::Get(),TEXT("VRLClip="),TestClip)){
                 for(auto& Item:Anim.Clips)if(Item.AssetName.ToString()==TestClip){ChooseAsset(Item);break;}
+                if(Anim.Additive()){
+                    FString BasePath;
+                    if(FParse::Value(FCommandLine::Get(),TEXT("VRLBase="),BasePath)){
+                        Anim.SetBase(LoadObject<UAnimSequence>(nullptr,*BasePath));
+                        ensureAlways(Anim.Base.IsValid());
+                        Anim.BaseFrame=Anim.BaseEnd()/3;
+                        Anim.SyncBase=FParse::Param(FCommandLine::Get(),TEXT("VRLSyncBase"));
+                    }
+                    UE_LOG(LogTemp,Display,TEXT("VRLAdditive base=%s frame=%d sync=%d"),*GetNameSafe(Anim.Base.Get()),Anim.BaseFrame,Anim.SyncBase);
+                }
                 UE_LOG(LogTemp,Display,TEXT("VRLClip choices=%d selected=%s %s"),Anim.Clips.Num(),*GetNameSafe(Anim.Clip.Get()),*Anim.Error);
             }else TogglePose();
         }
@@ -509,8 +550,48 @@ static void OpenSplit(AActor* Root){
     Animation->AddSlot().AutoHeight()[SNew(STextBlock).AutoWrapText(true).Text_Lambda([Image](){
         const auto& A=Image->Anim;
         if(!A.Error.IsEmpty() && !A.Clip.IsValid())return T(A.Error);
-        if(!A.Clip.IsValid())return T(TEXT("Drag an Animation Sequence here or choose Clips. Matching meshes animate on preview copies."));
-        return T(FString::Printf(TEXT("%d meshes   |   Frame %d / %d   |   %.2f fps   |   %.2f / %.2f s%s"),A.Copies.Num(),A.Frame(),A.End(),A.Rate,A.Time,A.Length(),A.Locked?TEXT("   |   Frozen"):TEXT("")));
+        if(!A.Clip.IsValid())return T(TEXT("Choose an Animation Sequence in Clips. Additive clips show Base Pose controls. If the list is empty, select a character root with a compatible skeleton or retarget the animation first."));
+        return T(FString::Printf(TEXT("%d meshes   |   %d linked   |   Frame %d / %d   |   %.2f fps   |   %.2f / %.2f s%s"),A.Copies.Num(),A.Followers,A.Frame(),A.End(),A.Rate,A.Time,A.Length(),A.Locked?TEXT("   |   Frozen"):TEXT("")));
+    })];
+    Animation->AddSlot().AutoHeight()[SNew(STextBlock).AutoWrapText(true).Text_Lambda([Image](){
+        const auto& A=Image->Anim;
+        if(!A.Clip.IsValid() || !A.Copies.Num())return T(TEXT("Choose the common parent to preview clothing and hair together."));
+        auto* M=A.Copies[0].Source.Get();
+        return M && M->GetOwner()?T(FString::Printf(TEXT("Pose source: %s  |  %d sampled directly, %d linked to source"),*M->GetOwner()->GetActorLabel(),A.Copies.Num()-A.Followers,A.Followers)):FText::GetEmpty();
+    })];
+    auto LayerControls=SNew(SVerticalBox)
+        .Visibility_Lambda([Image](){return Image->Anim.Additive()?EVisibility::Visible:EVisibility::Collapsed;})
+        .IsEnabled_Lambda([Image](){return !Image->Anim.Locked;});
+    Animation->AddSlot().AutoHeight()[LayerControls];
+    LayerControls->AddSlot().AutoHeight().Padding(0,2)[SNew(SHorizontalBox)
+        +SHorizontalBox::Slot().FillWidth(.28f)[SNew(STextBlock).Text(T(TEXT("Base Pose")))]
+        +SHorizontalBox::Slot()[SNew(SObjectPropertyEntryBox).AllowedClass(UAnimSequence::StaticClass()).AllowClear(true)
+            .ObjectPath_Lambda([Image](){return Image->Anim.Base.IsValid()?Image->Anim.Base->GetPathName():FString();})
+            .OnObjectChanged_Lambda([Image](const FAssetData& A){Image->Anim.SetBase(Cast<UAnimSequence>(A.GetAsset()));Image->Live();})]
+        +SHorizontalBox::Slot().AutoWidth()[SNew(SButton).Text(T(TEXT("Reference Pose")))
+            .OnClicked_Lambda([Image](){Image->Anim.SetBase(nullptr);Image->Live();return FReply::Handled();})]];
+    LayerControls->AddSlot().AutoHeight()[SNew(SHorizontalBox)
+        .Visibility_Lambda([Image](){return Image->Anim.Base.IsValid()?EVisibility::Visible:EVisibility::Collapsed;})
+        +SHorizontalBox::Slot().FillWidth(.28f)[SNew(STextBlock).Text(T(TEXT("Base Frame")))]
+        +SHorizontalBox::Slot()[SNew(SSpinBox<int32>).MinValue(0)
+            .MaxValue_Lambda([Image]()->TOptional<int32>{return Image->Anim.BaseEnd();})
+            .IsEnabled_Lambda([Image](){return !Image->Anim.SyncBase;})
+            .Value_Lambda([Image](){auto& A=Image->Anim;return A.SyncBase && A.Length()>0?FMath::RoundToInt(A.BaseEnd()*A.Time/A.Length()):A.BaseFrame;})
+            .OnValueChanged_Lambda([Image](int32 N){auto& A=Image->Anim;A.BaseFrame=FMath::Clamp(N,0,A.BaseEnd());A.StartOffset.Reset();Image->Live();})]
+        +SHorizontalBox::Slot().AutoWidth()[SNew(SCheckBox)
+            .IsChecked_Lambda([Image](){return Image->Anim.SyncBase?ECheckBoxState::Checked:ECheckBoxState::Unchecked;})
+            .OnCheckStateChanged_Lambda([Image](ECheckBoxState State){Image->Anim.SyncBase=State==ECheckBoxState::Checked;Image->Anim.StartOffset.Reset();Image->Live();})
+            [SNew(STextBlock).Text(T(TEXT("Sync Playback")))]]];
+    LayerControls->AddSlot().AutoHeight().Padding(0,2)[SNew(SHorizontalBox)
+        +SHorizontalBox::Slot().FillWidth(.28f)[SNew(STextBlock).Text(T(TEXT("Additive Weight")))]
+        +SHorizontalBox::Slot()[SNew(SSpinBox<float>).MinValue(0.f).MaxValue(1.f).Delta(.01f)
+            .Value_Lambda([Image](){return Image->Anim.Weight;})
+            .OnValueChanged_Lambda([Image](float V){Image->Anim.Weight=V;Image->Anim.StartOffset.Reset();Image->Live();})]];
+    LayerControls->AddSlot().AutoHeight()[SNew(STextBlock).AutoWrapText(true).Text_Lambda([Image](){
+        const auto& A=Image->Anim;
+        if(!A.BaseError.IsEmpty())return T(A.BaseError);
+        return T(A.Base.IsValid()?TEXT("Pick a fixed frame or sync both clips by playback percentage. Weight 0 shows the base alone."):
+            TEXT("Using the skeleton reference pose. Select a full-pose Animation Sequence to change the base."));
     })];
     auto Playback=SNew(SVerticalBox).IsEnabled_Lambda([Image](){return !Image->Anim.Locked;});
     Playback->AddSlot().AutoHeight()[SNew(SHorizontalBox)

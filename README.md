@@ -8,7 +8,9 @@ The project includes a C++ Slate editor, runtime components, HLSL shading code, 
 
 ## Quick start
 
-The tested setup is Windows with Unreal Engine 5.9 and a C++ toolchain configured for Unreal. Clone the full project. The plugin references materials, render targets and parameter collections in [Content/VRL](Content/VRL).
+The tested setup is Windows with Unreal Engine 5.9 and a C++ toolchain configured for Unreal. For a standalone install, copy [Plugins/VRLStylized](Plugins/VRLStylized) into your project's Plugins directory. Close the editor and rebuild the Editor target if needed. Enable **VRL Stylized** and open **Tools → VRL Stylized Tools**. Templates, render targets and parameter collections live in the plugin under **/VRLStylized/Core**. No sample map or Python generation step is required.
+
+To build the sample project instead, run the following commands.
 
 ```powershell
 git clone https://github.com/XinyiRan0001/UnrealStylizedTools.git
@@ -23,6 +25,14 @@ Adjust the engine path to your installation. Close the editor before building. O
 3. Select the face slot and choose **Apply Body Skin to This Slot** if needed. Follow [Face and hair](#face-and-hair) for calibration. On the sample character, inspect the existing materials before converting anything.
 4. In **Lighting**, choose a directional light and click **Add Lighting Controller**. Rotate the light to check the shading. Enable viewport **Realtime** for live previews.
 5. Use **Save All** to keep generated assets and level bindings. To return to the recorded assignments, choose **Restore originals and end comparison**. Generated assets remain available for reuse.
+
+### Adapting a different character
+
+Start with the imported actors in the level. If only one hair or clothing piece appears in **Material to edit**, click **Parent model** one level at a time. Confirm the slot count before applying a batch. Keep unrelated characters outside the selected hierarchy. Empty mesh components and editor helpers are skipped in the slot picker.
+
+The compatibility checker and converter inspect simple Base Color inputs, including a texture multiplied by a tint, and common texture and color parameter names. For custom graphs, expose a non-virtual sRGB Texture2D as **Base Texture** and an optional **Base Color Factor**. Procedural layers, UV transforms and paint masks may require manual adjustments. Transparent surfaces stay on their original materials.
+
+Use **Calibrate from eye bones** for a rig with distinct eye anchors. Namespaces, common side suffixes, VRM-style names and several Chinese and Japanese names are supported. Check orientation with **Preview Face Coverage**. With missing or ambiguous eye bones, choose the head manually and use two marker actors or the socket UV regions. Use your own UV0 layout in **Open UV Region Picker** before enabling **Socket Fill**. The original sample atlas is not applied to new characters.
 
 ## Feature guide
 
@@ -85,6 +95,10 @@ To reveal brows through the fringe, assign **Bangs** to the hair and **Feature**
 
 ## Before and after
 
+**Animation Preview Controller** automatically expands an individual skinned part to its parent when the group shares one skeleton and component transform. Choose the common character root manually for more complex hierarchies. Open **Animation Preview Controller → Clips** and select an animation sequence. The largest compatible mesh by bounds supplies the pose. Matching preview components share it via Leader Pose. Parts with morph targets or deformation sampling can evaluate the same clip directly. Unmatched meshes are listed and stay in the scene pose. Choose a narrower **Animation Root** to isolate a branch.
+
+Playback, stepping and Freeze Pose affect preview copies only. Skeleton retargeting and cloth physics are outside this preview workflow.
+
 Open **Setup → Open Before / After** with Toon or Cool / Warm active. Compare the original and converted appearance from the scene or a camera. Drag the divider, swap sides, change orientation, toggle labels or pause the view.
 
 **To inspect the shadow crossing the nose**
@@ -94,7 +108,30 @@ Open **Setup → Open Before / After** with Toon or Cool / Warm active. Compare 
 3. Sweep **Light Yaw** across the face or enable **Auto Light Rotation**. Change elevation to check the fringe shadow under different light angles.
 4. Use **Reset Light** and **Stop & Return to Scene Pose** when finished.
 
-Animation preview uses temporary copies of compatible skeletal meshes. Additive sequences are excluded. Pieces with incompatible skeletons need their own rig or animation setup. The split view is an editor inspection tool.
+Animation preview uses temporary copies of compatible skeletal meshes. For local-space or mesh-space rotation additive clips, **Base Pose** accepts a compatible full-pose sequence. Leave it empty for the skeleton reference pose. Set **Base Frame** for a still pose or enable **Sync Playback** to match the two clips by percentage. **Additive Weight** ranges from 0 (base only) to 1 (full delta). Freeze locks both layers. The original additive reference settings are preserved. Pieces with incompatible skeletons need their own rig or animation setup. The split view is an editor inspection tool.
+
+## Ambient lighting
+
+Add a movable **Sky Light** with a captured sky or specified cubemap. Recapture after changing a static sky. In **Material → Base Shading → Lighting**, adjust **Environment fill** from 0 to 2 (default 0.5). This works independently of the directional light controller. Toon uses Shadow Tint and Cool / Warm uses Cool Color. Regular surfaces evaluate diffuse sky harmonics along the edited normal. Clean face and Match Face use the constant terms so small normal changes do not introduce facial shadows.
+
+Existing material instance overrides take priority. For a sky-only comparison, set the separate Body Skin **Ambient Fill** offset to zero. A missing or black sky provides no environment contribution.
+
+## Additional lights
+
+With the **Stylized Lighting Controller** on the main Directional Light, place a Point Light, Spot Light or another Directional Light in the level. Enable viewport Realtime. Start with a colored Point Light a metre in front of a regular Toon surface. Adjust intensity, color and attenuation radius on the light itself. Move it outside its radius to check that the contribution disappears.
+
+The controller selects up to four additional lights per world by estimated strength, using the cast focus pivot when available. New lights are discovered every quarter second. Cel and Cool / Warm diffuse and standard highlights accumulate before MatCap without adding another shadow tint. Clean face overrides still apply. The Unlit path uses centimetres converted to metres for inverse square falloff. Only the key supplies projected shadows. Rect Lights, light functions and lighting channels are not evaluated.
+
+## Real-time cast shadows
+
+Select a character root and open **Lighting → Stylized Lighting Controller**. Add a controller to the directional key, then click **Focus Cast Shadow on Target**. Save the level to keep the focus binding. The feature starts disabled. One shared 1024 × 1024 orthographic depth map covers Toon receivers around the focus actor. The controller follows the combined bounds of its attached mesh components.
+
+1. Enable **Cast Shadows** on the directional light and the occluding mesh. Move an opaque cube between the light and a regular Toon surface. Enable viewport Realtime.
+2. Adjust **Shadow Strength** on the key and **Shadow tint** on the material. Use **Edge Softness** to filter the depth comparison. Increase **Depth Bias** for self-shadow speckles or decrease it if contact edges appear detached.
+3. Keep **Capture Width** just wide enough for the character. Increase **Caster Distance** to include occluders farther toward the light. Objects outside the capture cannot contribute.
+4. **Clean Face Lighting** and **Match Face** deliberately protect their regions. To test scene shadows on the body, choose **Original** under Body Shading. Check **Rendering Debug View → Shadow** and return to **Final**.
+
+The Unlit shader compares receiver depth against a light-space capture. This adds a render pass while active and does not use Unreal's Virtual Shadow Maps. Opaque and masked scene geometry visible to the capture can contribute. Translucent or hidden shadow-only casters and simultaneous independent viewport worlds are outside this implementation. The caster exclusion list refreshes twice per second.
 
 ## Rendering and diagnostics
 
@@ -102,7 +139,7 @@ Animation preview uses temporary copies of compatible skeletal meshes. Additive 
 - **Screen Space Rim Light** supports the key direction, a manual angle or all sides. **Contact Shadow** adds short-range occlusion with face and socket protection and per-material receive strength.
 - **Stylized Bloom** can isolate visible Toon emission. Enable **Material → Emission** first. **Stylized Color Grading** supports **Character Only**, character filtering, tonal colors and look presets. Shared rendering settings can affect other characters in the level.
 - **Rendering Debug View** isolates base color, world normals, shadow, face SDF, specular, rim, UV checker, emission, hair shadow, shadow mask and overlap. **Body Skin Diagnostics** adds face coverage, socket masks, lid shadows, pupil projection and boundary checks.
-- **Environment** provides studio preview and exposure controls. Exposure and tone mapping affect the final image. The Unlit Toon materials use a custom lighting rig, so additional lights and cast shadows can differ from Unity URP.
+- **Environment** provides studio preview and exposure controls. In Rendering → Rendering Environment, **Unity Style Preset** uses fixed +1.25 EV calibrated for NewMap and the Neutral curve. Use **Game Settings** in the viewport and enable post processing in Before / After. **Unreal Film Curve** at 0 keeps Neutral and at 1 returns to the engine film curve. **Restore Environment** disables the level-wide volume. Adjust exposure for other levels. Exposure and tone mapping affect the final image. The Unlit Toon materials use a custom lighting rig, so additional lights and cast shadows can differ from Unity URP.
 
 ## Performance and presets
 
@@ -126,4 +163,10 @@ After C++ edits, close Unreal and rebuild with **BuildEditor.ps1**. Shader fragm
 
 For editor regression tests, open **NewMap** and run `Automation RunTests VRL.Editor.` from the Unreal console. Python rendering tests use specific maps, fixtures and launch flags. Run them in a disposable editor session and leave test changes unsaved.
 
-The project uses assets under **/Game/VRL**. When moving to another project, migrate the referenced content with the plugin and verify the cooked build on your target platform.
+User-generated instances, masks and presets remain under **/Game/VRL**. Migrate these with your characters. The sample project includes exact package redirects for legacy templates. Verify your cooked build on the target platform.
+
+## Runtime and Shipping checks
+
+See [Win64 Shipping validation](SHIPPING_VALIDATION.md) for the DX11 and DX12 results, limitations and build commands.
+
+[Runtime performance results and profiling commands](RUNTIME_PERFORMANCE.md)

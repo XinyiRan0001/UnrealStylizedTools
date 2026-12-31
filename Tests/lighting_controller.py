@@ -22,7 +22,7 @@ def light(a):return a.get_component_by_class(u.DirectionalLightComponent)
 if not suns:suns.append(sub.spawn_actor_from_class(u.DirectionalLight,u.Vector(),transient=True))
 sun=max(suns,key=lambda a:light(a).get_editor_property('intensity'))
 key=light(sun)
-mpc=u.load_asset('/Game/VRL/MPC_VRLLighting')
+mpc=u.load_asset('/VRLStylized/Core/MPC_VRLLighting')
 def value(n):return u.MaterialLibrary.get_vector_parameter_value(w,mpc,n)
 def state():
  c=key.get_editor_property('light_color')

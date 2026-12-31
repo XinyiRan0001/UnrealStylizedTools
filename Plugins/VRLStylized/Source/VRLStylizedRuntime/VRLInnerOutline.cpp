@@ -1,6 +1,7 @@
 #include "VRLInnerOutline.h"
 #include "VRLLightingController.h"
 #include "EngineUtils.h"
+#include "UObject/ObjectSaveContext.h"
 #include "Engine/DirectionalLight.h"
 #include "Components/DirectionalLightComponent.h"
 #include "Components/PostProcessComponent.h"
@@ -164,7 +165,7 @@ void AVRLInnerOutline::Refresh()
     if(bInnerOutline && Passes.Num()!=3){
         Passes.Reset();
         Sources.Reset();
-        for(const TCHAR* Path:{TEXT("/Game/VRL/M_VRLNormalX"),TEXT("/Game/VRL/M_VRLNormalY"),TEXT("/Game/VRL/M_VRLInnerEdges")}){
+        for(const TCHAR* Path:{TEXT("/VRLStylized/Core/M_VRLNormalX"),TEXT("/VRLStylized/Core/M_VRLNormalY"),TEXT("/VRLStylized/Core/M_VRLInnerEdges")}){
             auto* Base=LoadObject<UMaterialInterface>(nullptr,Path);
             if(!Base){UE_LOG(LogTemp,Error,TEXT("Missing %s. Run build_inner_outline.py."),Path);return;}
             Sources.Add(Base);
@@ -173,7 +174,7 @@ void AVRLInnerOutline::Refresh()
     }
     Composite->Settings.WeightedBlendables.Array.Reset();
     if(RevealActive()){
-        if(!RevealSource) RevealSource=LoadObject<UMaterialInterface>(nullptr,TEXT("/Game/VRL/M_VRLBrowReveal"));
+        if(!RevealSource) RevealSource=LoadObject<UMaterialInterface>(nullptr,TEXT("/VRLStylized/Core/M_VRLBrowReveal"));
         if(!RevealSource){UE_LOG(LogTemp,Error,TEXT("Run build_inner_outline.py to install Hair Transparency."));}
         else{
             if(!FeatureBuffer){
@@ -193,7 +194,7 @@ void AVRLInnerOutline::Refresh()
         }
     }
     if(ContactActive()){
-        if(!ContactSource) ContactSource=LoadObject<UMaterialInterface>(nullptr,TEXT("/Game/VRL/M_VRLContactShadow"));
+        if(!ContactSource) ContactSource=LoadObject<UMaterialInterface>(nullptr,TEXT("/VRLStylized/Core/M_VRLContactShadow"));
         if(!ContactSource){UE_LOG(LogTemp,Error,TEXT("Run build_inner_outline.py to generate M_VRLContactShadow."));}
         else {
             if(!ContactPass) ContactPass=UMaterialInstanceDynamic::Create(ContactSource,this);
@@ -205,7 +206,7 @@ void AVRLInnerOutline::Refresh()
         }
     }
     if(RimActive()){
-        if(!RimSource) RimSource=LoadObject<UMaterialInterface>(nullptr,TEXT("/Game/VRL/M_VRLScreenRim"));
+        if(!RimSource) RimSource=LoadObject<UMaterialInterface>(nullptr,TEXT("/VRLStylized/Core/M_VRLScreenRim"));
         if(!RimSource){UE_LOG(LogTemp,Error,TEXT("Run build_inner_outline.py to generate M_VRLScreenRim."));}
         else{
             if(!RimPass) RimPass=UMaterialInstanceDynamic::Create(RimSource,this);
@@ -233,7 +234,7 @@ void AVRLInnerOutline::Refresh()
         if(BloomPasses.Num()!=4){
             BloomPasses.Reset();
             BloomSources.Reset();
-            for(const TCHAR* Path:{TEXT("/Game/VRL/M_VRLBloomExtract"),TEXT("/Game/VRL/M_VRLBloomX"),TEXT("/Game/VRL/M_VRLBloomY"),TEXT("/Game/VRL/M_VRLBloomAdd")}){
+            for(const TCHAR* Path:{TEXT("/VRLStylized/Core/M_VRLBloomExtract"),TEXT("/VRLStylized/Core/M_VRLBloomX"),TEXT("/VRLStylized/Core/M_VRLBloomY"),TEXT("/VRLStylized/Core/M_VRLBloomAdd")}){
                 auto* Base=LoadObject<UMaterialInterface>(nullptr,Path);
                 if(!Base){UE_LOG(LogTemp,Error,TEXT("Missing %s. Run build_inner_outline.py."),Path);break;}
                 BloomSources.Add(Base);
@@ -265,7 +266,7 @@ void AVRLInnerOutline::Refresh()
         }
     }
     if(GradeActive()){
-        if(!GradeSource) GradeSource=LoadObject<UMaterialInterface>(nullptr,TEXT("/Game/VRL/M_VRLStylizedGrade"));
+        if(!GradeSource) GradeSource=LoadObject<UMaterialInterface>(nullptr,TEXT("/VRLStylized/Core/M_VRLStylizedGrade"));
         if(!GradeSource){UE_LOG(LogTemp,Error,TEXT("Run build_inner_outline.py to install Stylized Color Grading."));}
         else{
             if(Filtered){
@@ -329,13 +330,27 @@ void AVRLInnerOutline::UpdateScreenLight()
     if(RimPass) RimPass->SetVectorParameterValue(TEXT("RimLightWS"),FLinearColor(Direction.X,Direction.Y,Direction.Z,1));
 }
 
-void AVRLInnerOutline::ScanMeshes()
+void AVRLInnerOutline::PreSave(FObjectPreSaveContext ObjectSaveContext)
 {
-    NextScan=FPlatformTime::Seconds()+1;
+    // ShowOnlyComponents is serialized even though its entries are weak.
+    // Never bake streamed actors into the persistent screen effects package.
+    ResetMeshLists();
+    NextScan=0; // Rebuild on the next editor or game tick.
+    Super::PreSave(ObjectSaveContext);
+}
+
+void AVRLInnerOutline::ResetMeshLists()
+{
     Capture->ClearShowOnlyComponents();
     FeatureCapture->ClearShowOnlyComponents();
     GlowCapture->ClearShowOnlyComponents();
     GradeCapture->ClearShowOnlyComponents();
+}
+
+void AVRLInnerOutline::ScanMeshes()
+{
+    NextScan=FPlatformTime::Seconds()+1;
+    ResetMeshLists();
     if(!Buffer && !GlowBuffer && !GradeBuffer) return;
     for(TActorIterator<AActor> It(GetWorld());It;++It){
         TInlineComponentArray<UMeshComponent*> Meshes(*It);

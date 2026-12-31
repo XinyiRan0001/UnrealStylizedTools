@@ -54,7 +54,7 @@ def tick(dt):
             u.log('VRLHair stats '+str((i,len([v for v in data if v>0]),max(data),sum(data),sum(v>.01 for v in data))))
             samples.append(data)
         if i<len(settings):
-            if i==8:dyn.set_texture_parameter_value("HairMask",u.load_asset("/Game/VRL/T_HairNeutral"))
+            if i==8:dyn.set_texture_parameter_value("HairMask",u.load_asset("/VRLStylized/Core/T_HairNeutral"))
             for k,v in settings[i].items():dyn.set_scalar_parameter_value(k,v)
         else:
             def count(a,b):return sum(abs(x-y)>.01 for x,y in zip(samples[a],samples[b]))

@@ -4,7 +4,7 @@ center=u.Vector(0,0,8500)
 sphere=sub.spawn_actor_from_class(u.StaticMeshActor,center,transient=True)
 mesh=sphere.get_component_by_class(u.StaticMeshComponent)
 mesh.set_static_mesh(u.load_asset('/Engine/BasicShapes/Sphere'))
-skin=u.load_asset('/Game/VRL/M_VRLBodySkin')
+skin=u.load_asset('/VRLStylized/Core/M_VRLBodySkin')
 w=u.get_editor_subsystem(u.UnrealEditorSubsystem).get_editor_world()
 r=u.RenderingLibrary
 
@@ -26,8 +26,8 @@ def apply(**settings):
   if isinstance(val,tuple):dyn.set_vector_parameter_value(k,u.LinearColor(*val,1))
   elif isinstance(val,u.Texture):dyn.set_texture_parameter_value(k,val)
   else:dyn.set_scalar_parameter_value(k,float(val))
-masters=[u.load_asset('/Game/VRL/'+n) for n in ('M_VRLToon','M_VRLToon_Auto','M_VRLBodySkin')]
-mpc=u.load_asset('/Game/VRL/MPC_VRLDebug')
+masters=[u.load_asset('/VRLStylized/Core/'+n) for n in ('M_VRLToon','M_VRLToon_Auto','M_VRLBodySkin')]
+mpc=u.load_asset('/VRLStylized/Core/MPC_VRLDebug')
 def debug(n):u.MaterialLibrary.set_vector_parameter_value(w,mpc,'VRLDebugSettings',u.LinearColor(n,16,0,0))
 white=(1,1,1)
 cases=[

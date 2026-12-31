@@ -22,7 +22,7 @@ def light(a):return a.get_component_by_class(u.DirectionalLightComponent)
 if not suns:suns.append(sub.spawn_actor_from_class(u.DirectionalLight,u.Vector(),transient=True))
 sun=max(suns,key=lambda a:light(a).get_editor_property('intensity'))
 key=light(sun)
-mpc=u.load_asset('/Game/VRL/MPC_VRLLighting')
+mpc=u.load_asset('/VRLStylized/Core/MPC_VRLLighting')
 original=sun.get_actor_rotation()
 rig=u.VRLLightingController.add_to_key(sun)
 sun.set_actor_rotation(u.Rotator(-30,0,109),False)
@@ -37,7 +37,7 @@ for actor in actors:
 assert materials
 frames=0
 modes=['Toon','CoolWarm','Rim','RimDebug']
-debug=u.load_asset('/Game/VRL/MPC_VRLDebug')
+debug=u.load_asset('/VRLStylized/Core/MPC_VRLDebug')
 def view(mode):u.MaterialLibrary.set_vector_parameter_value(w,debug,'VRLDebugSettings',u.LinearColor(mode,16,0,0))
 def tick(dt):
  global frames

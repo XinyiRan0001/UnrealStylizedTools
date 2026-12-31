@@ -18,7 +18,7 @@ for key,val in dict(Threshold=.46,Softness=.081,LineWidth=7.9,Transmission=1.3).
     assert abs(m.get_material_instance_scalar_parameter_value(dst,key)-val)<.001,key
 u.log('VRLC Body conversion PASS')
 world=u.get_editor_subsystem(u.UnrealEditorSubsystem).get_editor_world()
-dyn=u.MaterialLibrary.create_dynamic_material_instance(world,u.load_asset('/Game/VRL/MI_VRLBodySkin'))
+dyn=u.MaterialLibrary.create_dynamic_material_instance(world,u.load_asset('/VRLStylized/Core/MI_VRLBodySkin'))
 rt=u.RenderingLibrary.create_render_target2d(world,32,32)
 u.SystemLibrary.execute_console_command(world,'AssetCompilingManager.FinishAll')
 for k in ('Fill','Scatter','Transmission','LineWidth'):

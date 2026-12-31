@@ -31,8 +31,8 @@ mesh.set_material(0,dyn)
 dyn.set_vector_parameter_value('LightWS',u.LinearColor(1,.2,.4,1))
 dyn.set_vector_parameter_value('ClothTint',u.LinearColor(1,1,1,1))
 
-white=u.load_asset('/Game/VRL/T_HairWhite')
-gray=u.load_asset('/Game/VRL/T_HairNeutral')
+white=u.load_asset('/VRLStylized/Core/T_HairWhite')
+gray=u.load_asset('/VRLStylized/Core/T_HairNeutral')
 cases=[
  dict(PaintEnabled=1,PaintMode=0,PaintInvert=0,PaintStrength=1,PaintMap=white,ArtPreview=1,EditNormals=0,EditMask=white),
  dict(PaintInvert=1),dict(PaintMode=1),dict(PaintMode=2,PaintMap=gray),dict(PaintInvert=0,PaintMap=white,PaintStrength=.5),
@@ -45,7 +45,7 @@ cases=[
  dict(PaintMode=1),dict(PaintMode=2,PaintMap=gray),dict(PaintEnabled=0)]
 frames=0
 samples=[]
-masters=[skin,u.load_asset('/Game/VRL/M_VRLBodySkin'),u.load_asset('/Game/VRL/M_VRLToon')]
+masters=[skin,u.load_asset('/VRLStylized/Core/M_VRLBodySkin'),u.load_asset('/VRLStylized/Core/M_VRLToon')]
 def tick(dt):
  global frames,dyn
  frames+=1

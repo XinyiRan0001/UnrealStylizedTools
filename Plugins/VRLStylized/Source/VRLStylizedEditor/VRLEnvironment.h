@@ -29,6 +29,10 @@ class SEnvironment : public SCompoundWidget
         V->MarkPackageDirty();
         GEditor->RedrawLevelEditingViewports();
     }
+    static bool IsNeutral(const FWeightedBlendable& B)
+    {
+        return B.Object && B.Object->GetPathName()==TEXT("/VRLStylized/Core/M_VRLNeutral.M_VRLNeutral");
+    }
     static void Preset(Volume* V)
     {
         auto& P=V->Settings;
@@ -37,7 +41,7 @@ class SEnvironment : public SCompoundWidget
         P.bOverride_AutoExposureApplyPhysicalCameraExposure=true;
         P.AutoExposureApplyPhysicalCameraExposure=false;
         P.bOverride_AutoExposureBias=true;
-        P.AutoExposureBias=-0.35f;
+        P.AutoExposureBias=1.25f;
         P.bOverride_AutoExposureBiasCurve=true;
         P.AutoExposureBiasCurve=nullptr;
         P.bOverride_ExpandGamut=true;
@@ -45,7 +49,10 @@ class SEnvironment : public SCompoundWidget
         P.bOverride_BlueCorrection=true;
         P.BlueCorrection=0;
         P.bOverride_ToneCurveAmount=true;
-        P.ToneCurveAmount=0.25f;
+        P.WeightedBlendables.Array.RemoveAll(IsNeutral);
+        auto* Neutral=LoadObject<UMaterial>(nullptr,TEXT("/VRLStylized/Core/M_VRLNeutral.M_VRLNeutral"));
+        if(Neutral) P.WeightedBlendables.Array.Emplace(1.f,Neutral);
+        P.ToneCurveAmount=Neutral?0.f:.25f;
         P.bOverride_BloomIntensity=true;
         P.BloomIntensity=0.1f;
         P.bOverride_BloomThreshold=true;
@@ -72,6 +79,7 @@ class SEnvironment : public SCompoundWidget
             if (!V) {Message=TEXT("Unable to create volume.");return;}
             V->SetActorLabel(TEXT("VRL Stylized Environment"));
             V->Tags.Add(Tag);
+            V->SetIsSpatiallyLoaded(false);
             Cached=V;
         }
         V->Modify();
@@ -87,7 +95,7 @@ class SEnvironment : public SCompoundWidget
     bool Active() const {auto* V=Find(); return V && V->bEnabled && !GEditor->PlayWorld;}
     static bool IsBackdrop(const FWeightedBlendable& B)
     {
-        return B.Object && B.Object->GetPathName()==TEXT("/Game/VRL/M_VRLStudioBackground.M_VRLStudioBackground");
+        return B.Object && B.Object->GetPathName()==TEXT("/VRLStylized/Core/M_VRLStudioBackground.M_VRLStudioBackground");
     }
     void Edit(TFunctionRef<void(FPostProcessSettings&)> Fn)
     {
@@ -100,7 +108,7 @@ class SEnvironment : public SCompoundWidget
     }
     void Background(bool Enable)
     {
-        auto* M=Enable?LoadObject<UMaterial>(nullptr,TEXT("/Game/VRL/M_VRLStudioBackground.M_VRLStudioBackground")):nullptr;
+        auto* M=Enable?LoadObject<UMaterial>(nullptr,TEXT("/VRLStylized/Core/M_VRLStudioBackground.M_VRLStudioBackground")):nullptr;
         if (Enable && !M) {Message=TEXT("Run build_background.py first.");return;}
         Edit([M](FPostProcessSettings& P){
             P.WeightedBlendables.Array.RemoveAll(IsBackdrop);
@@ -131,6 +139,8 @@ public:
             .BodyContent()[Box]];
         Box->AddSlot().AutoHeight().Padding(2,4)[SNew(STextBlock).AutoWrapText(true).Text_Lambda([this](){
             if (!Message.IsEmpty()) return FText::FromString(Message);
+            if(Active() && Find()->Settings.WeightedBlendables.Array.ContainsByPredicate(IsNeutral))
+                return FText::FromString(TEXT("Entire level. Use Game Settings and enable post processing. Film Curve 0 uses Neutral. Set it to 1 for Unreal Film."));
             return FText::FromString(Active()?TEXT("Active | Entire level. Use Game Settings in the viewport."):TEXT("Off | Creates one level-wide post process volume. Save the level to keep it."));
         })];
         auto Button=[Box,Text](const TCHAR* Label,TFunction<void()> Fn){
@@ -159,7 +169,9 @@ public:
                 })]];
         };
         Field(TEXT("Exposure Comp. (EV)"),-8,8,[](const FPostProcessSettings& P){return P.AutoExposureBias;},[](FPostProcessSettings& P,float X){P.AutoExposureBias=X;});
-        Field(TEXT("Tone Curve"),0,1,[](const FPostProcessSettings& P){return P.ToneCurveAmount;},[](FPostProcessSettings& P,float X){P.ToneCurveAmount=X;});
+        Field(TEXT("Unreal Film Curve"),0,1,[](const FPostProcessSettings& P){return P.ToneCurveAmount;},[](FPostProcessSettings& P,float X){P.ToneCurveAmount=X;
+            for(auto& Entry:P.WeightedBlendables.Array)
+                if(IsNeutral(Entry))Entry.Weight=1.f-X;});
         Field(TEXT("Bloom Intensity"),0,2,[](const FPostProcessSettings& P){return P.BloomIntensity;},[](FPostProcessSettings& P,float X){P.BloomIntensity=X;});
         Field(TEXT("Saturation"),0,2,[](const FPostProcessSettings& P){return P.ColorSaturation.W;},[](FPostProcessSettings& P,float X){P.ColorSaturation.W=X;});
         Field(TEXT("Contrast"),0,2,[](const FPostProcessSettings& P){return P.ColorContrast.W;},[](FPostProcessSettings& P,float X){P.ColorContrast.W=X;});
@@ -182,7 +194,7 @@ public:
             if (Find()!=V || V->Settings.AutoExposureBias!=-1.25f) return;
             Background(false);
             Restore();
-            if (!Active() && V->Settings.WeightedBlendables.Array.IsEmpty()) UE_LOG(LogTemp,Display,TEXT("VRLE lifecycle PASS"));
+            if (!Active() && !V->Settings.WeightedBlendables.Array.ContainsByPredicate(IsBackdrop) && V->Settings.WeightedBlendables.Array.ContainsByPredicate(IsNeutral)) UE_LOG(LogTemp,Display,TEXT("VRLE lifecycle PASS"));
         }
     }
 };

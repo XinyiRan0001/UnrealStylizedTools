@@ -37,7 +37,7 @@ public:
     bool HasHairSource() const;
     UPROPERTY() int32 HairSlot=INDEX_NONE;
     UPROPERTY() TObjectPtr<class UTextureRenderTarget2D> EditorMask;
-    bool IsCapturingHair() const {return Capture!=nullptr;}
+    bool IsCapturingHair() const {return Capture!=nullptr && !bHairPaused;}
     UPROPERTY(VisibleInstanceOnly,Category="Hair Normals") TArray<TSoftObjectPtr<class UMeshComponent>> NormalReceivers;
     UPROPERTY(VisibleInstanceOnly,Category="Face") bool bUseAnchors=false;
     UPROPERTY() FVector LocalA=FVector::ZeroVector;
@@ -45,6 +45,9 @@ public:
     UPROPERTY() FVector LocalUp=FVector::UpVector;
     void SetAnchors(FVector A,FVector B,FVector Up);
     bool Refresh();
+    // Shared by calibration, manual anchor suggestions and the compatibility checker.
+    static FName FindAnchor(const TArray<FName>& Names,FName Role);
+    static TArray<FName> AnchorNames(class USkinnedMeshComponent* Mesh);
     bool Detect();
     virtual void OnRegister() override;
     virtual void OnUnregister() override;
@@ -64,6 +67,10 @@ private:
     TArray<TWeakObjectPtr<UMeshComponent>> ActiveMeshes;
     UMeshComponent* MakeHairCopy(UMeshComponent* Source,const TArray<int32>& Slots);
     int32 LiveSlot=INDEX_NONE;
+    // Keep the runtime material bound while paused so animated parameters survive.
+    bool bHairPaused=false;
+    TArray<FTransform> LastHairPose;
+    TArray<FTransform> CurrentHairPose;
     uint64 CaptureFrame=MAX_uint64;
     void StopHair();
     bool UpdateHair(const FVector& Origin,const FVector& Right,const FVector& Forward);

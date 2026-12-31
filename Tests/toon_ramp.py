@@ -34,7 +34,7 @@ assert lut and lut.get_name().startswith('T_ToonRamp'),lut
 
 assert lut.get_editor_property('srgb')
 assert m.get_material_instance_scalar_parameter_value(skin,'RampStrength')==1
-masters=[u.load_asset('/Game/VRL/'+n) for n in ('M_VRLToon','M_VRLToon_Auto','M_VRLBodySkin')]
+masters=[u.load_asset('/VRLStylized/Core/'+n) for n in ('M_VRLToon','M_VRLToon_Auto','M_VRLBodySkin')]
 frames=0
 samples=[]
 dyn=None

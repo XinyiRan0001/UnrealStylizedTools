@@ -3,7 +3,7 @@ struct FVRLStyles
     static bool Editable(UMaterialInstanceConstant* M){
         if(!IsToonSurface(M) || !M->IsAsset())return false;
         auto P=M->GetPathName();
-        return P!=TEXT("/Game/VRL/MI_VRLBodySkin.MI_VRLBodySkin") && P!=TEXT("/Game/VRL/MI_VRLToon.MI_VRLToon") && P!=TEXT("/Game/VRL/MI_VRLToon_Auto.MI_VRLToon_Auto");
+        return P!=TEXT("/VRLStylized/Core/MI_VRLBodySkin.MI_VRLBodySkin") && P!=TEXT("/VRLStylized/Core/MI_VRLToon.MI_VRLToon") && P!=TEXT("/VRLStylized/Core/MI_VRLToon_Auto.MI_VRLToon_Auto");
     }
     static float Value(UMaterialInstanceConstant* M,FName Key){
         float V=0;M->GetScalarParameterValue(FMaterialParameterInfo(Key),V);return V;
@@ -130,7 +130,7 @@ struct FVRLStyles
 #if WITH_DEV_AUTOMATION_TESTS
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVRLStylesTest,"VRL.Editor.Presets",EAutomationTestFlags::EditorContext|EAutomationTestFlags::EngineFilter)
 bool FVRLStylesTest::RunTest(const FString&){
-    auto* Template=LoadObject<UMaterialInstanceConstant>(nullptr,TEXT("/Game/VRL/MI_VRLBodySkin.MI_VRLBodySkin"));
+    auto* Template=LoadObject<UMaterialInstanceConstant>(nullptr,TEXT("/VRLStylized/Core/MI_VRLBodySkin.MI_VRLBodySkin"));
     if(!Template)return false;
     auto Make=[&](){
         auto* M=DuplicateObject<UMaterialInstanceConstant>(Template,GetTransientPackage(),MakeUniqueObjectName(GetTransientPackage(),Template->GetClass(),TEXT("PresetTest")));

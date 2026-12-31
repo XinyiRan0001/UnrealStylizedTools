@@ -191,7 +191,7 @@ bool FVRLBoundaryTest::RunTest(const FString&){
     FVRLFaceBoundary Copy;
     Copy.Keys.Empty();
     TestTrue(TEXT("Stored curve"),Copy.Load(Tex) && Copy.Keys==Curve.Keys);
-    auto* Master=LoadObject<UMaterial>(nullptr,TEXT("/Game/VRL/M_VRLBodySkin.M_VRLBodySkin"));
+    auto* Master=LoadObject<UMaterial>(nullptr,TEXT("/VRLStylized/Core/M_VRLBodySkin.M_VRLBodySkin"));
     if(!TestNotNull(TEXT("Body Skin"),Master))return false;
     auto* MI=NewObject<UMaterialInstanceConstant>(GetTransientPackage(),NAME_None,RF_Transient);
     MI->SetParentEditorOnly(Master);
@@ -215,7 +215,7 @@ bool FVRLBoundaryTest::RunTest(const FString&){
 #if WITH_DEV_AUTOMATION_TESTS
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVRLManualFaceTest,"VRL.Editor.FaceAnchors",EAutomationTestFlags::EditorContext|EAutomationTestFlags::EngineFilter)
 bool FVRLManualFaceTest::RunTest(const FString&){
-    auto* Master=LoadObject<UMaterial>(nullptr,TEXT("/Game/VRL/M_VRLBodySkin.M_VRLBodySkin"));
+    auto* Master=LoadObject<UMaterial>(nullptr,TEXT("/VRLStylized/Core/M_VRLBodySkin.M_VRLBodySkin"));
     if(!Master)return false;
     for(auto K:{TEXT("FaceEnabled"),TEXT("FaceClean"),TEXT("FaceMatchShadow"),TEXT("FaceRampPoint")}){
         float V=0;TestTrue(K,Master->GetScalarParameterValue(FMaterialParameterInfo(K),V) && V>0);

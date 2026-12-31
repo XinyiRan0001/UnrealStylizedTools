@@ -2,7 +2,7 @@
 import unreal as u
 m=u.MaterialEditingLibrary
 a=u.EditorAssetLibrary
-folder='/Game/VRL'
+folder='/VRLStylized/Core'
 path=folder+'/M_VRLOutline'
 existing=a.does_asset_exist(path)
 if existing:

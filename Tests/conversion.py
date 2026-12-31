@@ -28,7 +28,7 @@ tabs.spawn_registered_tab_by_id("VRLStylizedTools")
 dst=comp.get_material(0)
 assert m.get_material_instance_vector_parameter_value(dst,"BaseTint")==color
 tabs.close_tab_by_id("VRLStylizedTools")
-dyn=u.MaterialLibrary.create_dynamic_material_instance(world,u.load_asset('/Game/VRL/MI_VRLToon_Auto'))
+dyn=u.MaterialLibrary.create_dynamic_material_instance(world,u.load_asset('/VRLStylized/Core/MI_VRLToon_Auto'))
 dyn.set_vector_parameter_value("BaseTint",color)
 dyn.set_scalar_parameter_value("Threshold",-2.0)
 rt=u.RenderingLibrary.create_render_target2d(world,32,32)

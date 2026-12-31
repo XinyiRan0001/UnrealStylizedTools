@@ -1,0 +1,35 @@
+// Extra start
+[branch] if(ExtraSettings.x>.5){
+    float4 xp[4]={ExtraPos0,ExtraPos1,ExtraPos2,ExtraPos3};
+    float4 xd[4]={ExtraDir0,ExtraDir1,ExtraDir2,ExtraDir3};
+    float4 xc[4]={ExtraPower0,ExtraPower1,ExtraPower2,ExtraPower3};
+    [unroll] for(int jx=0;jx<4;jx++){
+        if(jx>=ExtraSettings.x)break;
+        float3 xl=xd[jx].xyz;
+        float xa=1;
+        float xr=xp[jx].w;
+        if(xr!=0){
+            xl=xp[jx].xyz-CastPosition.xyz;
+            float x2=max(.0001,dot(xl,xl));
+            xl*=rsqrt(x2);
+            float xu=saturate(x2*xr*xr);
+            float xf=1-xu*xu;
+            float axisLength=max(.00001,length(xd[jx].xyz));
+            xa=xr>0?xf*xf/max(.0001,x2*.0001):
+                (xu<1?pow(max(.000001,1-xu),max(0,axisLength-1)):0);
+            if(xd[jx].w>=-1){
+                float cone=saturate((dot(xl,xd[jx].xyz)/axisLength-xd[jx].w)*xc[jx].w);
+                xa*=cone*cone;
+            }
+        }
+        float xn=dot(toonN,xl);
+        float xw=max(.0001,Softness);
+        float xb=smoothstep(Threshold-xw,Threshold+xw,xn);
+        float3 xh=xl+Parameters.CameraVector;
+        float xs=pow(saturate(dot(toonN,xh/max(length(xh),.000001))),SpecularPower);
+        xs=smoothstep(.45,.55,xs)*xb*SpecularStrength*(1-HairEnabled)*(1-StylizedSpecular)*(1-clothCoverage);
+        float3 xdiff=coolStyle?lerp(CoolColor.rgb,WarmColor.rgb,xb)*saturate(xn*.5+.5):float3(xb,xb,xb);
+        capBase+=(vrlBase*xdiff+xs)*xa*xc[jx].rgb;
+    }
+}
+// Extra end

@@ -12,7 +12,7 @@ bool FVRLDeformTest::RunTest(const FString&){
     P[1].X=P[2].Y=.5;D.Evaluate(P,1,.5);
     TestTrue(TEXT("Smoothing"),FMath::IsNearlyZero(D.Values[0]));
     D.Evaluate(P,4,1);TestEqual(TEXT("Clamp compression"),D.Values[0],-1.f);
-    auto* Mat=LoadObject<UMaterial>(nullptr,TEXT("/Game/VRL/M_VRLOutline.M_VRLOutline"));
+    auto* Mat=LoadObject<UMaterial>(nullptr,TEXT("/VRLStylized/Core/M_VRLOutline.M_VRLOutline"));
     float V=0;
     if(!Mat || !TestTrue(TEXT("Upgraded outline"),Mat->GetScalarParameterValue(FMaterialParameterInfo(TEXT("DeformationInfluence")),V) && V==0))return false;
     UWorld* World=GEditor->GetEditorWorldContext().World();

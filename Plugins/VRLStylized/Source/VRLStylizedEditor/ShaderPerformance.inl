@@ -213,7 +213,7 @@ struct FVRLQuality
 #if WITH_DEV_AUTOMATION_TESTS
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVRLPerformanceTest,"VRL.Editor.ShaderPerformance",EAutomationTestFlags::EditorContext|EAutomationTestFlags::EngineFilter)
 bool FVRLPerformanceTest::RunTest(const FString&){
-    auto* Template=LoadObject<UMaterialInstanceConstant>(nullptr,TEXT("/Game/VRL/MI_VRLBodySkin.MI_VRLBodySkin"));
+    auto* Template=LoadObject<UMaterialInstanceConstant>(nullptr,TEXT("/VRLStylized/Core/MI_VRLBodySkin.MI_VRLBodySkin"));
     if(!Template)return false;
     auto* M=DuplicateObject<UMaterialInstanceConstant>(Template,GetTransientPackage(),MakeUniqueObjectName(GetTransientPackage(),Template->GetClass(),TEXT("PerfTest")));
     M->ClearFlags(RF_Public|RF_Standalone);M->SetFlags(RF_Transient);

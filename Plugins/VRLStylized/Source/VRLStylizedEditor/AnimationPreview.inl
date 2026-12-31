@@ -1,7 +1,43 @@
 // Transient components live in the editor world only for the two captures.
 // No playback instance, transform or tick setting on the source actor is changed.
 struct FClipPreview {
+    // GLB scene imports commonly place all skinned parts beside each other.
+    // Only expand a leaf inside a single co-located rig, never a mixed group.
+    static AActor* CharacterRoot(AActor* Selected){
+        if(!IsValid(Selected))return Selected;
+        auto* Parent=Selected->GetAttachParentActor();
+        auto* Part=Selected->FindComponentByClass<USkeletalMeshComponent>();
+        if(!Parent || !Part || !Part->GetSkeletalMeshAsset())return Selected;
+        auto* Skeleton=Part->GetSkeletalMeshAsset()->GetSkeleton();
+        if(!Skeleton)return Selected;
+        TArray<AActor*> Group;
+        Parent->GetAttachedActors(Group,true,true);Group.Add(Parent);
+        int32 Count=0;
+        for(auto* Actor:Group)if(IsValid(Actor)){
+            TInlineComponentArray<USkeletalMeshComponent*> Meshes(Actor);
+            for(auto* M:Meshes)if(auto* Asset=M->GetSkeletalMeshAsset()){
+                if(Asset->GetSkeleton()!=Skeleton || !M->GetComponentTransform().Equals(Part->GetComponentTransform(),.001))return Selected;
+                ++Count;
+            }
+        }
+        return Count>1?Parent:Selected;
+    }
+    static bool SharesPose(USkeletalMeshComponent* Body,USkeletalMeshComponent* Part){
+        if(!Body->GetComponentTransform().Equals(Part->GetComponentTransform(),.001))return false;
+        const auto& A=Body->GetSkeletalMeshAsset()->GetRefSkeleton();
+        const auto& B=Part->GetSkeletalMeshAsset()->GetRefSkeleton();
+        if(B.GetNum()<2 || B.GetNum()>A.GetNum())return false;
+        for(int32 i=0;i<B.GetNum();++i){
+            const int32 j=A.FindBoneIndex(B.GetBoneName(i));
+            if(j==INDEX_NONE || !A.GetRefBonePose()[j].Equals(B.GetRefBonePose()[i],.001))return false;
+            const int32 Parent=B.GetParentIndex(i);
+            if(A.GetParentIndex(j)!=(Parent==INDEX_NONE?INDEX_NONE:A.FindBoneIndex(B.GetBoneName(Parent))))return false;
+        }
+        return true;
+    }
+    int32 Followers=0;
     struct FCopy {
+        bool Follow=false;
         TWeakObjectPtr<USkeletalMeshComponent> Source;
         TStrongObjectPtr<USkeletalMeshComponent> Mesh;
         TStrongObjectPtr<UVRLDeformationOutline> Strain;
@@ -15,6 +51,45 @@ struct FClipPreview {
     TArray<FFrame> Frames;
     TWeakObjectPtr<AActor> Root;
     TStrongObjectPtr<UAnimSequence> Clip;
+    TStrongObjectPtr<UAnimSequence> Base;
+    int32 BaseFrame=0;
+    bool SyncBase=false;
+    float Weight=1;
+    FString BaseError;
+    bool Additive()const{return Clip.IsValid() && Clip->IsValidAdditive();}
+    int32 BaseEnd()const{return Base.IsValid()?FMath::Max(0,Base->GetNumberOfSampledKeys()-1):0;}
+    float BaseAt(float At)const{
+        if(!Base.IsValid())return 0;
+        if(SyncBase && Length()>0)return Base->GetPlayLength()*FMath::Clamp(At/Length(),0.f,1.f);
+        return FMath::Min(Base->GetPlayLength(),BaseFrame/FMath::Max(1.f,float(Base->GetSamplingFrameRate().AsDecimal())));
+    }
+    bool CanUseBase(UAnimSequence* Asset)const{
+        if(!Asset)return true;
+        if(!Asset->GetSkeleton() || Asset->AdditiveAnimType!=AAT_None)return false;
+        for(auto& P:Copies)if(!P.Follow){
+            auto* Mesh=P.Mesh->GetSkeletalMeshAsset();
+            if(!Mesh || !Mesh->GetSkeleton() || !Mesh->GetSkeleton()->IsCompatibleForEditor(Asset->GetSkeleton()))return false;
+        }
+        return true;
+    }
+    void SetBase(UAnimSequence* Asset){
+        if(!CanUseBase(Asset)){
+            BaseError=TEXT("Choose a full-pose sequence compatible with the preview skeleton. The previous base is still active.");
+            return;
+        }
+        BaseError.Reset();Base.Reset(Asset);BaseFrame=0;SyncBase=false;StartOffset.Reset();
+    }
+    bool EvaluateAt(USkeletalMeshComponent* M,float At){
+        if(Additive()){
+            auto* Instance=Cast<UVRLAdditivePreview>(M->GetAnimInstance());
+            if(!Instance)return false;
+            Instance->Sample(Clip.Get(),At,Base.Get(),BaseAt(At),Weight);
+        }else M->SetPosition(At,false);
+        M->TickAnimation(0,false);
+        M->RefreshBoneTransforms();
+        M->MarkRenderDynamicDataDirty();
+        return true;
+    }
     TArray<FAssetData> Clips;
     float Time=0,Rate=30,Speed=1;
     bool Playing=false,Loop=true,Locked=false,Resume=false;
@@ -49,12 +124,14 @@ struct FClipPreview {
     }
     void Detach(){
         for(auto& F:Frames)if(F.Copy->IsRegistered())F.Copy->UnregisterComponent();
+        for(auto& P:Copies)if(P.Follow && P.Mesh->LeaderPoseComponent.IsValid())P.Mesh->SetLeaderPoseComponent(nullptr);
         for(auto& P:Copies)if(P.Mesh->IsRegistered())P.Mesh->UnregisterComponent();
     }
     void Stop(){
         Detach();
         for(auto& P:Copies)if(P.Strain.IsValid())P.Strain->Release();
-        Frames.Reset();Copies.Reset();Clip.Reset();
+        Base.Reset();BaseFrame=0;SyncBase=false;Weight=1;BaseError.Reset();
+        Followers=0;Frames.Reset();Copies.Reset();Clip.Reset();
         Time=0;Locked=Playing=Resume=false;Error.Reset();StartOffset.Reset();
     }
     ~FClipPreview(){Stop();}
@@ -86,32 +163,52 @@ struct FClipPreview {
     void Select(UAnimSequence* Sequence){
         Stop();
         if(!Sequence)return;
-        if(!Sequence->GetSkeleton() || Sequence->IsValidAdditive()){
-            Error=TEXT("Choose a non-additive animation sequence with a skeleton.");return;
+        if(!Sequence->GetSkeleton() || (Sequence->AdditiveAnimType!=AAT_None && !Sequence->IsValidAdditive())){
+            Error=TEXT("Check the clip skeleton and its authored additive reference settings.");return;
         }
         TArray<AActor*> Parts;Actors(Parts);
-        int32 Skipped=0;
+        USkeletalMeshComponent* Body=nullptr;
+        for(auto* Actor:Parts)if(IsValid(Actor)){
+            TInlineComponentArray<USkeletalMeshComponent*> Meshes(Actor);
+            for(auto* M:Meshes)if(auto* Asset=M->GetSkeletalMeshAsset()){
+                if(!M->IsRegistered() || !Asset->GetSkeleton() || !Asset->GetSkeleton()->IsCompatibleForEditor(Sequence->GetSkeleton()))continue;
+                if(!Body || M->Bounds.SphereRadius>Body->Bounds.SphereRadius)Body=M;
+            }
+        }
+        if(!Body){Error=TEXT("No compatible body. Choose a character root and a clip for its skeleton.");return;}
+        TArray<FString> Skipped;
         for(auto* A:Parts)if(IsValid(A)){
             TInlineComponentArray<USkeletalMeshComponent*> Meshes(A);
             for(auto* M:Meshes){
                 auto* Asset=M->GetSkeletalMeshAsset();
                 if(!Asset || !M->IsRegistered())continue;
-                if(!Asset->GetSkeleton() || !Asset->GetSkeleton()->IsCompatibleForEditor(Sequence->GetSkeleton())){++Skipped;continue;}
+                const bool Direct=Asset->GetSkeleton() && Asset->GetSkeleton()->IsCompatibleForEditor(Sequence->GetSkeleton());
+                // Independent evaluation preserves morph curves and deformation samplers.
+                const bool Follow=M!=Body && SharesPose(Body,M) && (!Direct ||
+                    (Asset->GetMorphTargets().IsEmpty() && !A->FindComponentByClass<UVRLDeformationOutline>()));
+                if(!Direct && !Follow){Skipped.Add(A->GetActorLabel());continue;}
                 auto& P=Copies.AddDefaulted_GetRef();
                 P.Source=M;
+                P.Follow=Follow;
+                if(Follow)++Followers;
                 P.Mesh.Reset(NewObject<USkeletalMeshComponent>(GetTransientPackage(),NAME_None,RF_Transient));
                 P.Mesh->SetCollisionEnabled(ECollisionEnabled::NoCollision);
                 P.Mesh->SetGenerateOverlapEvents(false);
                 P.Mesh->SetCanEverAffectNavigation(false);
                 P.Mesh->SetHiddenInGame(false);
                 P.Mesh->SetSkeletalMesh(Asset);
-                P.Mesh->SetAnimationMode(EAnimationMode::AnimationSingleNode);
+                P.Mesh->SetForcedLOD(1);
+                if(!Follow && Sequence->IsValidAdditive())P.Mesh->SetAnimInstanceClass(UVRLAdditivePreview::StaticClass());
+                else P.Mesh->SetAnimationMode(EAnimationMode::AnimationSingleNode);
                 P.Mesh->SetComponentTickEnabled(false);
                 P.Mesh->bDisableClothSimulation=true;
             }
         }
         if(!Copies.Num()){Error=TEXT("No compatible skeletal meshes. Check Animation Root and the clip skeleton.");return;}
-        if(Skipped)Error=FString::Printf(TEXT("%d incompatible meshes stay in their scene pose."),Skipped);
+        const int32 Driver=Copies.IndexOfByPredicate([Body](const FCopy& P){return P.Source.Get()==Body;});
+        if(Driver==INDEX_NONE){Stop();Error=TEXT("Body unavailable. Refresh the animation root.");return;}
+        Copies.Swap(0,Driver);
+        if(Skipped.Num())Error=TEXT("Unmatched meshes in scene pose: ")+FString::Join(Skipped,TEXT(", "));
         Clip.Reset(Sequence);
         Rate=FMath::Max(1.f,float(Sequence->GetSamplingFrameRate().AsDecimal()));
         for(auto* A:Parts)if(IsValid(A)){
@@ -143,11 +240,16 @@ struct FClipPreview {
             Copy->OverrideMaterials=M->OverrideMaterials;
             Copy->OverlayMaterial=M->OverlayMaterial;
             Copy->MaterialSlotsOverlayMaterial=M->MaterialSlotsOverlayMaterial;
+            if(P.Follow){
+                auto* Leader=Copies[0].Mesh.Get();
+                if(!Leader->IsRegistered() || !Copy->GetComponentTransform().Equals(Leader->GetComponentTransform(),.001))return false;
+                Copy->SetLeaderPoseComponent(Leader,true);
+            }
             Copy->RegisterComponentWithWorld(World);
-            Copy->SetAnimation(Clip.Get());
-            Copy->SetPosition(StartOffset.IsSet()?Time:0.f,false);
-            Copy->TickAnimation(0,false);
-            Copy->RefreshBoneTransforms();
+            if(!P.Follow){
+                if(!Additive())Copy->SetAnimation(Clip.Get());
+                if(!EvaluateAt(Copy,StartOffset.IsSet()?Time:0.f))return false;
+            }
             Copy->UpdateBounds();
             Copy->MarkRenderDynamicDataDirty();
             auto Values=M->GetCustomPrimitiveData().Data;
@@ -160,6 +262,7 @@ struct FClipPreview {
         if(First){
             FVector Delta=FVector::ZeroVector;
             double Radius=0;
+            bool Anchored=false;
             for(auto& P:Copies){
                 auto* M=P.Source.Get();
                 if(M->Bounds.SphereRadius<=Radius || M->GetNumBones()==0)continue;
@@ -174,20 +277,23 @@ struct FClipPreview {
                     return (M->GetSocketLocation(Link->LeftEye)+M->GetSocketLocation(Link->RightEye))*.5;
                 };
                 Delta=Mid(Link->Target)-Mid(C);
+                Anchored=true;
                 Radius=Link->Target->Bounds.SphereRadius;
                 break;
             }
-            StartOffset=RootTransform.InverseTransformVector(Delta.Size()>.5*Radius?Delta:FVector::ZeroVector);
+            StartOffset=RootTransform.InverseTransformVector((Anchored || Delta.Size()>.5*Radius)?Delta:FVector::ZeroVector);
         }
         const FVector Shift=RootTransform.TransformVector(StartOffset.GetValue());
         for(auto& P:Copies){
             auto* M=P.Mesh.Get();
             if(!Shift.IsNearlyZero())M->AddWorldOffset(Shift,false,nullptr,ETeleportType::TeleportPhysics);
-            if(First && Time>0){
-                M->SetPosition(Time,false);M->TickAnimation(0,false);
-                M->RefreshBoneTransforms();M->MarkRenderDynamicDataDirty();
+            if(!P.Follow && First && Time>0){
+                if(!EvaluateAt(M,Time))return false;
             }
             M->UpdateBounds();
+            // Transient meshes do not get a world tick before the two captures.
+            // Build the proxy from the sampled pose and corrected world transform.
+            M->MarkRenderStateDirty();
             bool Sampled=false;
             TInlineComponentArray<UVRLDeformationOutline*> Samplers(P.Source->GetOwner());
             for(auto* Sampler:Samplers)if(Sampler->Target==P.Source.Get() && Sampler->bEnabled){

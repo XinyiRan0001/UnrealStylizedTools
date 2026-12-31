@@ -110,6 +110,8 @@ private:
     UPROPERTY() TArray<TObjectPtr<class UMaterialInterface>> Sources;
     UPROPERTY(Transient) TArray<TObjectPtr<class UMaterialInstanceDynamic>> Passes;
     UPROPERTY(Transient) TObjectPtr<class UTextureRenderTarget2D> Buffer;
+    virtual void PreSave(FObjectPreSaveContext ObjectSaveContext) override;
+    void ResetMeshLists();
     void ScanMeshes();
     double NextScan=0;
 };

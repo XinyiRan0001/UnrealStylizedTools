@@ -1,5 +1,5 @@
 from build_toon import *
-mat=ue.load_asset('/Game/VRL/M_VRLBodySkin')
+mat=ue.load_asset('/VRLStylized/Core/M_VRLBodySkin')
 node=M.get_material_property_input_node(mat,ue.MaterialProperty.MP_EMISSIVE_COLOR)
 shader=Path(__file__).resolve().parents[2]/'Shaders/BodySkin.ush'
 code=node.get_editor_property('code').split('// Unity Toon 7')[0]+shader.read_text(encoding='utf-8-sig')

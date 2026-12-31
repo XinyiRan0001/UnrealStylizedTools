@@ -2,7 +2,7 @@ import unreal as u
 w=u.get_editor_subsystem(u.UnrealEditorSubsystem).get_editor_world()
 r=u.RenderingLibrary
 rt=r.create_render_target2d(w,32,32)
-src=u.load_asset('/Game/VRL/MI_VRLBodySkin')
+src=u.load_asset('/VRLStylized/Core/MI_VRLBodySkin')
 dyn=u.MaterialLibrary.create_dynamic_material_instance(w,src)
 u.SystemLibrary.execute_console_command(w,'AssetCompilingManager.FinishAll')
 for k in ('Fill','Scatter','Transmission','LineWidth'):

@@ -1,9 +1,9 @@
 """Build the capture-only silhouette material for multi-slot hair meshes."""
 import unreal as u
 m=u.MaterialEditingLibrary
-path='/Game/VRL/M_VRLHairCaster'
+path='/VRLStylized/Core/M_VRLHairCaster'
 if not u.EditorAssetLibrary.does_asset_exist(path):
-    mat=u.AssetToolsHelpers.get_asset_tools().create_asset('M_VRLHairCaster','/Game/VRL',u.Material,u.MaterialFactoryNew())
+    mat=u.AssetToolsHelpers.get_asset_tools().create_asset('M_VRLHairCaster','/VRLStylized/Core',u.Material,u.MaterialFactoryNew())
     mat.set_editor_property('blend_mode',u.BlendMode.BLEND_MASKED)
     mat.set_editor_property('two_sided',True)
     mat.set_editor_property('shading_model',u.MaterialShadingModel.MSM_UNLIT)

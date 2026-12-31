@@ -4,7 +4,7 @@ center=u.Vector(0,0,8500)
 sphere=sub.spawn_actor_from_class(u.StaticMeshActor,center,transient=True)
 mesh=sphere.get_component_by_class(u.StaticMeshComponent)
 mesh.set_static_mesh(u.load_asset('/Engine/BasicShapes/Sphere'))
-skin=u.load_asset('/Game/VRL/M_VRLBodySkin')
+skin=u.load_asset('/VRLStylized/Core/M_VRLBodySkin')
 w=u.get_editor_subsystem(u.UnrealEditorSubsystem).get_editor_world()
 r=u.RenderingLibrary
 
@@ -28,13 +28,13 @@ def apply(**settings):
   else:dyn.set_scalar_parameter_value(k,float(val))
 m=u.MaterialEditingLibrary
 for mat in ('M_VRLToon','M_VRLToon_Auto','M_VRLBodySkin'):
- base=u.load_asset('/Game/VRL/'+mat)
+ base=u.load_asset('/VRLStylized/Core/'+mat)
  mask=m.get_material_property_input_node(base,u.MaterialProperty.MP_OPACITY_MASK)
  assert mask and 'FrontMode' in mask.get_editor_property('code'),mat
  assert 'VRLFrontCull' in map(str,m.get_scalar_parameter_names(base)),mat
 u.log('VRLMask graph PASS')
 mi=u.MaterialInstanceConstant()
-m.set_material_instance_parent(mi,u.load_asset('/Game/VRL/M_VRLToon_Auto'))
+m.set_material_instance_parent(mi,u.load_asset('/VRLStylized/Core/M_VRLToon_Auto'))
 P=mi.get_editor_property('base_property_overrides')
 for k,val in dict(override_blend_mode=True,blend_mode=u.BlendMode.BLEND_MASKED,override_two_sided=True,two_sided=True,override_opacity_mask_clip_value=True,opacity_mask_clip_value=.5).items():
  P.set_editor_property(k,val)

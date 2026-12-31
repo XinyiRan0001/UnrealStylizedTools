@@ -18,26 +18,64 @@ UVRLFaceFrame::UVRLFaceFrame()
     PrimaryComponentTick.bCanEverTick=true;
     PrimaryComponentTick.TickGroup=TG_PostUpdateWork;
 }
+TArray<FName> UVRLFaceFrame::AnchorNames(USkinnedMeshComponent* Mesh)
+{
+    TArray<FName> Names;
+    if(Mesh){
+        Mesh->GetBoneNames(Names);
+        for(auto N:Mesh->GetAllSocketNames())Names.AddUnique(N);
+    }
+    return Names;
+}
+
+FName UVRLFaceFrame::FindAnchor(const TArray<FName>& Names,FName Role)
+{
+    // Prefer exact, unprefixed deform bones. Reject tied candidates and eyelid / IK controls.
+    static const TMap<FName,TArray<FString>> Roles={
+        {TEXT("Head"),{TEXT("head"),TEXT("head01"),TEXT("headbone"),TEXT("bipchead"),TEXT("\u982d"),TEXT("\u5934")}},
+        {TEXT("Neck"),{TEXT("neck"),TEXT("neck01"),TEXT("neck1"),TEXT("bipcneck"),TEXT("\u9996"),TEXT("\u8116\u5b50")}},
+        {TEXT("LeftEye"),{TEXT("eyel"),TEXT("lefteye"),TEXT("eyeleft"),TEXT("leye"),TEXT("eyeballl"),TEXT("leyeball"),TEXT("lefteyeball"),TEXT("bipleye"),TEXT("\u5de6\u76ee"),TEXT("\u5de6\u773c")}},
+        {TEXT("RightEye"),{TEXT("eyer"),TEXT("righteye"),TEXT("eyeright"),TEXT("reye"),TEXT("eyeballr"),TEXT("reyeball"),TEXT("righteyeball"),TEXT("bipreye"),TEXT("\u53f3\u76ee"),TEXT("\u53f3\u773c")}}
+    };
+    const auto* Keys=Roles.Find(Role);
+    if(!Keys)return NAME_None;
+    int Best=0; FName Result;
+    for(FName Name:Names){
+        FString S=Name.ToString().ToLower();
+        int32 Cut;
+        if(S.FindLastChar(':',Cut) || S.FindLastChar('|',Cut))S=S.Mid(Cut+1);
+        for(const TCHAR* Sep:{TEXT(" "),TEXT("_"),TEXT("-"),TEXT(".")})S.ReplaceInline(Sep,TEXT(""));
+        if(S.Contains(TEXT("ctrl")) || S.Contains(TEXT("eyelid")) || S.Contains(TEXT("brow")) || S.StartsWith(TEXT("ik")))continue;
+        int Score=0;
+        for(const auto& K:*Keys){
+            if(S==K)Score=4;
+            else if(S.EndsWith(K))Score=FMath::Max(Score,2);
+            else if(S.EndsWith(K+TEXT("socket")) || S.EndsWith(K+TEXT("joint")) || S.EndsWith(K+TEXT("jnt")))Score=FMath::Max(Score,1);
+        }
+        if(Score>Best){Best=Score;Result=Name;}
+        else if(Score==Best && Result!=Name)Result=NAME_None;
+    }
+    return Result;
+}
+
 bool UVRLFaceFrame::Detect()
 {
-    if(!Target) return false;
-    auto Resolve=[this](FName& Name,std::initializer_list<const TCHAR*> Aliases){
-        if(Target->GetBoneIndex(Name)!=INDEX_NONE) return;
-        for(const TCHAR* Alias:Aliases)
-            for(int32 i=0;i<Target->GetNumBones();++i)
-            {
-                FName B=Target->GetBoneName(i);
-                FString S=B.ToString().ToLower().Replace(TEXT("_"),TEXT("")).Replace(TEXT("."),TEXT(""));
-                if(S.EndsWith(Alias)){Name=B;return;}
-            }
+    if(!Target)return false;
+    auto Names=AnchorNames(Target);
+    auto Resolve=[&](FName Current,FName Role){
+        return !Current.IsNone() && Target->DoesSocketExist(Current)?Current:FindAnchor(Names,Role);
     };
-    Resolve(HeadBone,{TEXT("head")});
-    Resolve(NeckBone,{TEXT("neck"),TEXT("neck01")});
-    Resolve(LeftEye,{TEXT("eyel"),TEXT("lefteye"),TEXT("leye")});
-    Resolve(RightEye,{TEXT("eyer"),TEXT("righteye"),TEXT("reye")});
-    if(!Target->DoesSocketExist(HeadBone) || !Target->DoesSocketExist(LeftEye) || !Target->DoesSocketExist(RightEye))return false;
-    bUseAnchors=false;
-    return Refresh();
+    FName H=Resolve(HeadBone,TEXT("Head")),N=Resolve(NeckBone,TEXT("Neck"));
+    FName A=Resolve(LeftEye,TEXT("LeftEye")),B=Resolve(RightEye,TEXT("RightEye"));
+    if(H.IsNone() || A.IsNone() || B.IsNone() || A==B || H==A || H==B ||
+       Target->GetSocketLocation(A).Equals(Target->GetSocketLocation(B),.001))return false;
+    auto OldHead=HeadBone,OldA=LeftEye,OldB=RightEye,OldN=NeckBone;
+    const bool Manual=bUseAnchors;
+    HeadBone=H;NeckBone=N;LeftEye=A;RightEye=B;bUseAnchors=false;
+    if(Refresh())return true;
+    HeadBone=OldHead;LeftEye=OldA;RightEye=OldB;NeckBone=OldN;bUseAnchors=Manual;
+    Refresh();
+    return false;
 }
 void UVRLFaceFrame::SetAnchors(FVector A,FVector B,FVector Up){
     if(!Target || !Target->DoesSocketExist(HeadBone))return;
@@ -49,6 +87,9 @@ void UVRLFaceFrame::StopHair()
 {
     if(IsValid(Capture)) Capture->DestroyComponent();
     Capture=nullptr;
+    bHairPaused=false;
+    LastHairPose.Reset();
+    CurrentHairPose.Reset();
     if(LiveMI && Bound.IsValid() && Bound->GetMaterial(LiveSlot)==LiveMI)
         Bound->SetMaterial(LiveSlot,ParentMI);
     LiveMI=nullptr;
@@ -180,6 +221,44 @@ bool UVRLFaceFrame::UpdateHair(const FVector& Origin,const FVector& Right,const 
             Capture->ShowOnlyComponent(Copy?Copy:Source);
         }
         Capture->RegisterComponentWithWorld(World);
+    }
+    if(World->IsGameWorld()){
+        // Never discard the MID here. Gameplay may hold it and raise strength again.
+        float Strength=1.f;
+        Material->GetScalarParameterValue(FMaterialParameterInfo(TEXT("FringeStrength")),Strength);
+        if(Strength<=0.f || !M->IsVisible() || M->bHiddenInGame ||
+           (M->GetOwner() && M->GetOwner()->IsHidden())){
+            bHairPaused=true;
+            return false;
+        }
+        if(bHairPaused){
+            bHairPaused=false;
+            CaptureFrame=MAX_uint64;
+        }
+        if(CaptureFrame!=GFrameCounter){
+            CurrentHairPose.Reset();
+            CurrentHairPose.Emplace(FRotationMatrix::MakeFromXY(-Forward,-Right).ToQuat(),Origin,FVector(Right.Size()));
+            for(const auto& Ref:ActiveMeshes){
+                auto* Source=Ref.Get();
+                CurrentHairPose.Add(Source->GetComponentTransform());
+                if(auto* Skin=Cast<USkinnedMeshComponent>(Source)){
+                    if(auto* Leader=Skin->LeaderPoseComponent.Get())Skin=Leader;
+                    CurrentHairPose.Append(Skin->GetComponentSpaceTransforms());
+                }
+            }
+            // Bound reuse for non-bone changes such as material or cloth animation.
+            // Force a second capture after registration while render proxies settle.
+            if(CaptureFrame!=MAX_uint64 && GFrameCounter-CaptureFrame<4 &&
+               CurrentHairPose.Num()==LastHairPose.Num()){
+                bool Same=true;
+                for(int32 I=0;I<CurrentHairPose.Num();++I){
+                    if(!CurrentHairPose[I].Equals(LastHairPose[I],1.e-6)){Same=false;break;}
+                }
+                if(Same)return true;
+            }
+            if(CaptureFrame!=MAX_uint64)Swap(CurrentHairPose,LastHairPose);
+            else LastHairPose.Reset();
+        }
     }
     if(CaptureFrame!=GFrameCounter){
         for(int32 I=0;I<HairCopies.Num();++I)if(auto* Copy=HairCopies[I].Get())

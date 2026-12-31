@@ -15,7 +15,7 @@ asset=src.get_skeletal_mesh_asset()
 mats=list(asset.get_editor_property('materials'))
 assert len(mats)==1,len(mats)
 asset.set_editor_property('materials',mats+[mats[0]])
-selected=u.load_asset('/Game/VRL/M_VRLHairCaster')
+selected=u.load_asset('/VRLStylized/Core/M_VRLHairCaster')
 other=u.load_asset('/Engine/EngineMaterials/DefaultMaterial')
 assert selected and other
 src.set_material(0,selected)

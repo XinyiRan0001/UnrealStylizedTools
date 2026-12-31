@@ -6,6 +6,16 @@ head=next(a for a in actors if a.get_actor_label().startswith('head_'))
 root=head.get_attach_parent_actor() or head
 def comp(a):return a.get_component_by_class(u.SkeletalMeshComponent)
 def snapshot():return [[m.get_path_name() if m else None for m in comp(a).get_materials()] for a in actors]
+if 'VRLClip=VRLTestLayer' in u.SystemLibrary.get_command_line():
+ source=u.load_asset('/Game/Character/final-repaired/SkeletalMeshes/pose')
+ assert source and isinstance(source,u.AnimSequence)
+ layer=u.AssetToolsHelpers.get_asset_tools().duplicate_asset('VRLTestLayer','/Game/Developers/VRLPreviewTests',source)
+ assert layer
+ layer.set_editor_property('ref_pose_type',u.AdditiveBasePoseType.ABPT_LOCAL_ANIM_FRAME)
+ layer.set_editor_property('ref_frame_index',0)
+ kind=u.AdditiveAnimationType.AAT_ROTATION_OFFSET_MESH_SPACE if 'VRLMeshSpace' in u.SystemLibrary.get_command_line() else u.AdditiveAnimationType.AAT_LOCAL_SPACE_BASE
+ layer.set_editor_property('additive_anim_type',kind)
+ u.log('VRLAdditive fixture '+str(kind))
 saved=snapshot()
 suns=[a for a in sub.get_all_level_actors() if isinstance(a,u.DirectionalLight)]
 def states():
@@ -16,8 +26,9 @@ before=states()
 editor=u.get_editor_subsystem(u.UnrealEditorSubsystem)
 w=editor.get_editor_world()
 eyes=(comp(head).get_socket_location('Eye_L')+comp(head).get_socket_location('Eye_R'))*.5
-editor.set_level_viewport_camera_info(eyes+(u.Vector(30,0,-3) if 'VRLShadowTest' in u.SystemLibrary.get_command_line() else u.Vector(52,0,-14)),u.Rotator(0,0,180))
-sub.set_selected_level_actors([root])
+editor.set_level_viewport_camera_info(eyes+(u.Vector(80,0,-14) if 'VRLPartTest' in u.SystemLibrary.get_command_line() else u.Vector(30,0,-3) if 'VRLShadowTest' in u.SystemLibrary.get_command_line() else u.Vector(52,0,-14)),u.Rotator(0,0,180))
+part_test='VRLPartTest' in u.SystemLibrary.get_command_line()
+sub.set_selected_level_actors([head if part_test else root])
 tabs=u.get_editor_subsystem(u.EditorUtilitySubsystem)
 if tabs.does_tab_exist('VRLStylizedTools'):tabs.close_tab_by_id('VRLStylizedTools')
 u.SystemLibrary.execute_console_command(w,'AssetCompilingManager.FinishAll')
@@ -38,6 +49,14 @@ def tick(dt):
    import re
    samples=[tuple(map(int,match.groups())) for l in lines if (match:=re.search(r'VRLClip frame=.*synced=(\d+)/(\d+) moved=(\d+) locked=(\d+)',l))]
    assert len(samples)==4 and all(a==b and a>0 for a,b,_,_ in samples),samples
+   if part_test:
+    assert all(a==len(actors) for a,b,m,lock in samples),samples
+    parts=[match.groups() for line in lines if (match:=re.search(r'VRLPart step=(\d+) mesh=(\S+) linked=(\d+) vertices=(\d+) delta=([0-9.]+)',line))]
+    for step in ('1','2','3'):
+     group=[(name,int(link),int(count),float(delta)) for frame,name,link,count,delta in parts if frame==step]
+     assert len(group)==len(actors) and sum(x[1] for x in group)==len(actors)-1,group
+     assert all(n>0 and (d>.001 if step=='1' else d==0) for _,_,n,d in group),group
+    u.log('VRLPart skinning PASS')
    assert samples[1][2]>0 and all(not m and lock for a,b,m,lock in samples[2:]),samples
    assert any('VRLClip stopped copies=0' in l for l in lines)
    assert not any('Ensure condition failed' in l for l in lines)

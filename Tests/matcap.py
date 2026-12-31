@@ -54,8 +54,8 @@ def tick(dt):
             samples.append([p.r if p.a<.01 else 0 for p in raw])
         if i<len(settings):
             if i in (5,6):
-                dyn.set_texture_parameter_value('MatCapMap',u.load_asset('/Game/VRL/T_MatCap'+('Pearl' if i==5 else 'Steel')))
-            if i==11:dyn.set_texture_parameter_value('MatCapMask',u.load_asset('/Game/VRL/T_HairNeutral'))
+                dyn.set_texture_parameter_value('MatCapMap',u.load_asset('/VRLStylized/Core/T_MatCap'+('Pearl' if i==5 else 'Steel')))
+            if i==11:dyn.set_texture_parameter_value('MatCapMask',u.load_asset('/VRLStylized/Core/T_HairNeutral'))
             if i==12:dyn.set_vector_parameter_value('MatCapTint',u.LinearColor(0,1,1,1))
             for k,v in settings[i].items():dyn.set_scalar_parameter_value(k,v)
         else:

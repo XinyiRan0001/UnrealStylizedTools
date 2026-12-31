@@ -1,10 +1,10 @@
 """Create the optional depth-based studio backdrop once."""
 import unreal as u
 m=u.MaterialEditingLibrary
-path='/Game/VRL/M_VRLStudioBackground'
+path='/VRLStylized/Core/M_VRLStudioBackground'
 mat=u.load_asset(path) if u.EditorAssetLibrary.does_asset_exist(path) else None
 if not mat:
-    mat=u.AssetToolsHelpers.get_asset_tools().create_asset('M_VRLStudioBackground','/Game/VRL',u.Material,u.MaterialFactoryNew())
+    mat=u.AssetToolsHelpers.get_asset_tools().create_asset('M_VRLStudioBackground','/VRLStylized/Core',u.Material,u.MaterialFactoryNew())
     mat.set_editor_property('material_domain',u.MaterialDomain.MD_POST_PROCESS)
     mat.set_editor_property('blendable_location',u.BlendableLocation.BL_SCENE_COLOR_AFTER_TONEMAPPING)
     def add(cls,x,y):

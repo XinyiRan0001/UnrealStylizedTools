@@ -18,6 +18,18 @@ public:
     UFUNCTION(BlueprintCallable,Category="VRL")
     void RestoreOriginalKey();
     void Refresh();
+    UPROPERTY(EditAnywhere,BlueprintReadWrite,Category="Real-time Cast Shadow",meta=(DisplayName="Enable Real-time Cast Shadow"))
+    bool bRealTimeCastShadow=false;
+    UPROPERTY(EditInstanceOnly,BlueprintReadWrite,Category="Real-time Cast Shadow",meta=(EditCondition="bRealTimeCastShadow"))
+    TSoftObjectPtr<AActor> ShadowFocus;
+    UPROPERTY(EditAnywhere,BlueprintReadWrite,Category="Real-time Cast Shadow",meta=(DisplayName="Capture Width (cm)",ClampMin="10",ClampMax="20000",EditCondition="bRealTimeCastShadow"))
+    float ShadowWidth=500.f;
+    UPROPERTY(EditAnywhere,BlueprintReadWrite,Category="Real-time Cast Shadow",meta=(DisplayName="Caster Distance (cm)",ClampMin="10",ClampMax="50000",EditCondition="bRealTimeCastShadow"))
+    float ShadowReach=1500.f;
+    UPROPERTY(EditAnywhere,BlueprintReadWrite,Category="Real-time Cast Shadow",meta=(DisplayName="Depth Bias (cm)",ClampMin="0",ClampMax="20",EditCondition="bRealTimeCastShadow"))
+    float ShadowBias=.35f;
+    UPROPERTY(EditAnywhere,BlueprintReadWrite,Category="Real-time Cast Shadow",meta=(DisplayName="Edge Softness (texels)",ClampMin="0",ClampMax="4",EditCondition="bRealTimeCastShadow"))
+    float ShadowSoftness=1.f;
     void CaptureKey();
     virtual void OnRegister() override;
     virtual void OnUnregister() override;
@@ -52,7 +64,15 @@ private:
     UPROPERTY() float OriginalShadow=1;
     UPROPERTY() FRotator OriginalRotation=FRotator::ZeroRotator;
     FTSTicker::FDelegateHandle EditorTick;
+    double NextLightScan=0;
+    TArray<TWeakObjectPtr<class ULightComponent>> SceneLights;
     bool bPublished=false;
+    UPROPERTY(Transient,DuplicateTransient) TObjectPtr<class USceneCaptureComponent2D> ShadowCapture;
+    UPROPERTY() TObjectPtr<class UTextureRenderTarget2D> ShadowMap;
+    uint64 LastShadowFrame=MAX_uint64;
+    double NextCasterCheck=0;
+    void StopShadow();
+    void UpdateShadow(bool Active);
     void ReadKey();
     void WriteKey(bool Rotate,bool Photometry);
     void Publish(bool Enabled);

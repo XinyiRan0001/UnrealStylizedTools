@@ -11,7 +11,7 @@ tabs=u.get_editor_subsystem(u.EditorUtilitySubsystem)
 if tabs.does_tab_exist('VRLStylizedTools'):
     tabs.close_tab_by_id('VRLStylizedTools')
 w=u.get_editor_subsystem(u.UnrealEditorSubsystem).get_editor_world()
-mpc=u.load_asset('/Game/VRL/MPC_VRLDebug')
+mpc=u.load_asset('/VRLStylized/Core/MPC_VRLDebug')
 def view():return u.MaterialLibrary.get_vector_parameter_value(w,mpc,'VRLDebugSettings').r
 def set_view(mode,tiles=16):
  u.MaterialLibrary.set_vector_parameter_value(w,mpc,'VRLDebugSettings',u.LinearColor(mode,tiles,0,0))
@@ -47,7 +47,7 @@ mesh.set_overlay_material(None,True,0)
 cases=[(i,16) for i in range(12)]+[(7,3),(0,16),(8,16)]
 frames=0
 samples=[]
-masters=[skin,u.load_asset('/Game/VRL/M_VRLBodySkin'),u.load_asset('/Game/VRL/M_VRLToon')]
+masters=[skin,u.load_asset('/VRLStylized/Core/M_VRLBodySkin'),u.load_asset('/VRLStylized/Core/M_VRLToon')]
 def tick(dt):
  global frames,dyn
  frames+=1
@@ -96,7 +96,7 @@ def tick(dt):
    dyn.set_scalar_parameter_value('GlowEnabled',1.)
    dyn.set_scalar_parameter_value('GlowPower',1.)
    dyn.set_vector_parameter_value('GlowColor',u.LinearColor(.25,.5,1,1))
-   dyn.set_texture_parameter_value('GlowMap',u.load_asset('/Game/VRL/T_HairWhite'))
+   dyn.set_texture_parameter_value('GlowMap',u.load_asset('/VRLStylized/Core/T_HairWhite'))
   set_view(*cases[j])
   if head and i in (1,2,3,4,7,9):
    u.AutomationLibrary.take_high_res_screenshot(640,640,str(dest/('Debug'+str(i)+'.png')),delay=0.0)

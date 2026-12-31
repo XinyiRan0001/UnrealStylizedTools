@@ -1,0 +1,29 @@
+// Main directional light, linear orthographic depth in Unreal centimetres.
+// Outside the capture fade to the unoccluded band. Never darken the sky fill.
+float castVisibility = 1.0;
+[branch] if (CastOrigin.w > 0 && rigActive)
+{
+    float3 castDelta = CastPosition.xyz - CastOrigin.xyz;
+    float2 castUV = .5 + float2(dot(castDelta, CastRight.xyz), -dot(castDelta, CastUp.xyz)) * CastRight.w;
+    float castZ = dot(castDelta, CastForward.xyz);
+    float inside = .5 - max(abs(castUV.x-.5),abs(castUV.y-.5));
+    [branch] if (inside > 0 && castZ > 0)
+    {
+        uint sw,sh;
+        CastDepth.GetDimensions(sw,sh);
+        float2 pixel = castUV*float2(sw,sh);
+        float texel = rcp(max(.000001,CastRight.w*sw));
+        float nL = abs(dot(toonN,CastForward.xyz));
+        float slopeBias = min(3.,sqrt(saturate(1-nL*nL))/max(nL,.2));
+        float bias = CastUp.w + slopeBias*texel*(.75+CastForward.w);
+        float occlusion = 0;
+        [unroll] for(int sy=-1;sy<=1;sy++)
+        [unroll] for(int sx=-1;sx<=1;sx++){
+            int2 coord = int2(clamp(pixel+float2(sx,sy)*CastForward.w,0.,float2(sw-1,sh-1)));
+            float blocker = CastDepth.Load(int3(coord,0)).r;
+            occlusion += (blocker>0 && castZ > blocker+bias) ? 1 : 0;
+        }
+        castVisibility = 1 - saturate(CastOrigin.w)*smoothstep(0,.035,inside)*occlusion/9.;
+    }
+}
+float castDiffuse=lerp(castVisibility,1.,saturate(paintValue));

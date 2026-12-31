@@ -1,0 +1,10 @@
+// Neutral curve in exposure-adjusted linear RGB. Undo exposure here because
+// the engine still applies it in its output transform with Film disabled.
+float exposure = max(ExposureScale, 1.e-6);
+float3 x = clamp(SceneRGB.rgb * (View.OneOverPreExposure * exposure), 0., 65504.);
+const float white = 5.3;
+const float scale = 1. / ((white * (.2 * white + .0696) + .00544) /
+                         (white * (.2 * white + .29) + .0816) - 1./15.);
+x *= scale;
+float3 mapped = ((x * (.2*x + .0696) + .00544) / (x * (.2*x + .29) + .0816) - 1./15.) * scale;
+return max(mapped,0.) * (View.PreExposure / exposure);

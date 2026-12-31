@@ -36,7 +36,7 @@ struct FVRLBatch
         P->Modify();
         P->SetMaterial(I,Before?(S.Inherited && SlotDefault(P,I)==S.Original?nullptr:S.Original.Get()):S.Applied.Get());
         auto* Overlay=P->GetOverlayMaterial(true,I);
-        if(Before && Overlay && Overlay->GetMaterial() && Overlay->GetMaterial()->GetPathName()==TEXT("/Game/VRL/M_VRLOutline.M_VRLOutline")){
+        if(Before && Overlay && Overlay->GetMaterial() && Overlay->GetMaterial()->GetPathName()==TEXT("/VRLStylized/Core/M_VRLOutline.M_VRLOutline")){
             S.Outline=Overlay;P->SetOverlayMaterial(nullptr,true,I);
         }else if(!Before && S.Outline){
             if(!Overlay)P->SetOverlayMaterial(S.Outline,true,I);
@@ -44,26 +44,20 @@ struct FVRLBatch
         }
     }
     static UMaterialInstanceConstant* Convert(UMaterialInterface* Original,bool Test,bool Body,FString& Status){
-        UTexture* Image=nullptr;
-        FLinearColor Tint=FLinearColor::White;
-        for (const TCHAR* Key : {TEXT("BaseColorTexture"),TEXT("Base Color Texture"),TEXT("Albedo"),TEXT("BaseColor"),TEXT("Base Color"),TEXT("DiffuseTexture"),TEXT("Diffuse"),TEXT("MainTex"),TEXT("_MainTex"),TEXT("_BaseMap")})
-        {
-            UTexture* Value=nullptr;
-            if (Original->GetTextureParameterValue(FMaterialParameterInfo(Key),Value) && Value)
-            { Image=Value; break; }
+        if(!Original || (Original->GetBlendMode()!=BLEND_Opaque && Original->GetBlendMode()!=BLEND_Masked)){
+            Status=TEXT("Only opaque and masked surfaces can be converted. Original kept.");return nullptr;
         }
-        bool HasTint=false;
-        for (const TCHAR* Key : {TEXT("BaseColorFactor"),TEXT("BaseTint"),TEXT("BaseColor"),TEXT("Base Color"),TEXT("Base Color Tint"),TEXT("DiffuseColor"),TEXT("Tint"),TEXT("Color"),TEXT("_Color"),TEXT("_BaseColor")})
-        {
-            FLinearColor Value;
-            if (Original->GetVectorParameterValue(FMaterialParameterInfo(Key),Value))
-            { Tint=Value; HasTint=true; break; }
+        FVRLBaseInput Base;
+        if(!Base.Read(Original)){
+            Status=TEXT("No supported base texture or tint. Original material kept.");return nullptr;
         }
-        if (!Image && !HasTint)
-        { Status=TEXT("No supported base texture or tint parameter. Original material kept."); return nullptr; }
-        if (Image && (!Image->IsA<UTexture2D>() || !Image->SRGB || Image->VirtualTextureStreaming))
-        { Status=TEXT("Albedo requires a non-virtual sRGB Texture2D. Original material kept."); return nullptr; }
-        auto* Source=LoadObject<UMaterialInstanceConstant>(nullptr,Body ? TEXT("/Game/VRL/MI_VRLBodySkin.MI_VRLBodySkin") : TEXT("/Game/VRL/MI_VRLToon_Auto.MI_VRLToon_Auto"));
+        if(!Base.Compatible()){
+            Status=TEXT("Albedo requires a non-virtual sRGB Texture2D. Original material kept.");return nullptr;
+        }
+        auto* Image=Base.Image;
+        auto Tint=Base.Tint;
+        bool HasTint=Base.HasTint;
+        auto* Source=LoadObject<UMaterialInstanceConstant>(nullptr,Body ? TEXT("/VRLStylized/Core/MI_VRLBodySkin.MI_VRLBodySkin") : TEXT("/VRLStylized/Core/MI_VRLToon_Auto.MI_VRLToon_Auto"));
         if (!Source) { Status=TEXT("Missing Toon template. Run build_toon.py."); return nullptr; }
         UMaterialInstanceConstant* Copy=nullptr;
         if (Test)
@@ -82,6 +76,12 @@ struct FVRLBatch
         if (!Copy) { Status=TEXT("Could not create the material instance."); return nullptr; }
         if (Image) Copy->SetTextureParameterValueEditorOnly(FMaterialParameterInfo(TEXT("Albedo")),Image);
         Copy->SetVectorParameterValueEditorOnly(FMaterialParameterInfo(TEXT("BaseTint")),Tint);
+        if(Body){
+            // A template can contain another character's atlas and live projection.
+            for(auto Key:{TEXT("SocketFill"),TEXT("SocketAW"),TEXT("SocketAH"),TEXT("SocketBW"),TEXT("SocketBH"),
+                          TEXT("FaceWeight"),TEXT("FringeEnabled")})
+                Copy->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(Key),0.f);
+        }
         if (Body && IsToonSurface(Original))
         {
             FLinearColor Dir;
@@ -116,8 +116,8 @@ struct FVRLBatch
         TSet<UMaterialInstanceConstant*> Styled;
         auto SetStyle=[&](UMaterialInterface* Mat){
             auto* MI=Cast<UMaterialInstanceConstant>(Mat);
-            if(!MI || (!Test && (!MI->IsAsset() || MI->GetPathName()==TEXT("/Game/VRL/MI_VRLBodySkin.MI_VRLBodySkin") ||
-                MI->GetPathName()==TEXT("/Game/VRL/MI_VRLToon.MI_VRLToon") || MI->GetPathName()==TEXT("/Game/VRL/MI_VRLToon_Auto.MI_VRLToon_Auto"))))return false;
+            if(!MI || (!Test && (!MI->IsAsset() || MI->GetPathName()==TEXT("/VRLStylized/Core/MI_VRLBodySkin.MI_VRLBodySkin") ||
+                MI->GetPathName()==TEXT("/VRLStylized/Core/MI_VRLToon.MI_VRLToon") || MI->GetPathName()==TEXT("/VRLStylized/Core/MI_VRLToon_Auto.MI_VRLToon_Auto"))))return false;
             if(!Styled.Contains(MI)){
                 MI->Modify();
                 MI->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(TEXT("MaterialStyle")),Op==EVRLBatch::Cool?1.f:0.f);
@@ -236,7 +236,7 @@ bool FVRLBatchTest::RunTest(const FString&){
     Parts[1]->SetMaterial(0,Glass);
     Run(EVRLBatch::Restore);
     TestTrue(TEXT("Original restored"),Parts[0]->GetMaterial(0)==Original && !FVRLBatch::Get(Parts[0]));
-    auto* Template=LoadObject<UMaterialInstanceConstant>(nullptr,TEXT("/Game/VRL/MI_VRLToon_Auto.MI_VRLToon_Auto"));
+    auto* Template=LoadObject<UMaterialInstanceConstant>(nullptr,TEXT("/VRLStylized/Core/MI_VRLToon_Auto.MI_VRLToon_Auto"));
     if(!Template)return false;
     Parts[0]->SetMaterial(0,Template);
     Run(EVRLBatch::Adopt);

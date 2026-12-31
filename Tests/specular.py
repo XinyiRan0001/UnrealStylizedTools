@@ -55,7 +55,7 @@ def tick(dt):
             samples.append([p.r if p.a<.01 else 0 for p in raw])
             u.log('VRLSpec data '+str((i,max(samples[-1]),sum(samples[-1]))))
         if i<len(settings):
-            if i==4:dyn.set_texture_parameter_value('SpecMask',u.load_asset('/Game/VRL/T_HairNeutral'))
+            if i==4:dyn.set_texture_parameter_value('SpecMask',u.load_asset('/VRLStylized/Core/T_HairNeutral'))
             if i==11:dyn.set_vector_parameter_value('SpecTint',u.LinearColor(0,1,1,1))
             for k,v in settings[i].items():dyn.set_scalar_parameter_value(k,v)
         else:
