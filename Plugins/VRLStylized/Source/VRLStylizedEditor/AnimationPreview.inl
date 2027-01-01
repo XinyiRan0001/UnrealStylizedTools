@@ -309,6 +309,7 @@ struct FClipPreview {
             if(!Link)continue;
             auto* C=F.Copy.Get();
             C->bUseAnchors=Link->bUseAnchors;C->LocalA=Link->LocalA;C->LocalB=Link->LocalB;C->LocalUp=Link->LocalUp;
+            C->CopyMouthSettings(*Link);
             C->HeadBone=Link->HeadBone;C->LeftEye=Link->LeftEye;C->RightEye=Link->RightEye;
             C->NeckBone=Link->NeckBone;C->FlipForward=Link->FlipForward;C->FollowLight=Link->FollowLight;
             C->NormalReceivers.Reset();

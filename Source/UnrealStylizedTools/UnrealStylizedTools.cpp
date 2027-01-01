@@ -9,7 +9,7 @@ public:
     {
         FDefaultGameModuleImpl::StartupModule();
 #if WITH_EDITOR
-        if(FParse::Param(FCommandLine::Get(),TEXT("VRLBrowTest")))
+        if(FParse::Param(FCommandLine::Get(),TEXT("VRLBrowTest")) || FParse::Param(FCommandLine::Get(),TEXT("VRLEyeLightTest")))
             FWorldDelegates::OnWorldPostActorTick.AddStatic(&VRLBrowTest::Tick);
 #endif
 #if VRL_SHIPPING_PROBE

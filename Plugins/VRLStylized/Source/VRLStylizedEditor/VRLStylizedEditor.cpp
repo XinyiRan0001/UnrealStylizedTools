@@ -97,6 +97,7 @@ static const FName TabId(TEXT("VRLStylizedTools"));
 static FText T(const FString& S) { return FText::FromString(S); }
 
 #include "FaceSDF.inl"
+#include "AnatomicalFace.inl"
 #include "BrowPicker.inl"
 #include "BaseInput.inl"
 #include "ModelCompatibility.inl"
@@ -283,8 +284,16 @@ class SPanelTools final : public SCompoundWidget
             }
         }
         FVRLBatch Job;
+        for(auto* A:Actors){
+            auto* Root=A;
+            while(Root->GetAttachParentActor() && Actors.Contains(Root->GetAttachParentActor()))
+                Root=Root->GetAttachParentActor();
+            Job.Groups.Add(A,Root);
+        }
         Job.Run(Parts,Op);
         Status=Job.Summary(Op);
+        if(Op==EVRLBatch::Inspect)FMessageDialog::Open(EAppMsgType::Ok,FText::FromString(Status+TEXT("\n\n")+Job.Report));
+        if(Op==EVRLBatch::Setup && Inner.IsValid())Inner->Refresh();
     }
     void Apply(bool Test=false, bool Body=false)
     {
@@ -454,6 +463,70 @@ class SPanelTools final : public SCompoundWidget
         return V;
     }
 
+    static float RevealStrength(int Type,int Preset){
+        static constexpr float Looks[3][6]={
+            {.16f,.32f,.24f,.12f,.22f,.04f},
+            {.30f,.65f,.55f,.35f,.50f,.10f},
+            {.50f,.88f,.76f,.60f,.78f,.24f}};
+        return Looks[Preset][Type-3];
+    }
+    void SetFeatureType(int Type){
+        auto* Mat=Current();
+        if(!Mat || GEditor->PlayWorld)return;
+        FScopedTransaction Tx(T(TEXT("Set facial feature")));
+        Mat->Modify();
+        auto Set=[Mat](FName K,float V){Mat->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(K),V);};
+        const float OldFeatureType=Read(TEXT("BrowRole"),-1);
+        if(OldFeatureType==Type)return;
+        Set(TEXT("BrowRole"),Type);
+        if(Type>=3){
+            Set(TEXT("BrowOpacity"),RevealStrength(Type,1));
+            if(OldFeatureType<1.5f){
+                Set(TEXT("BrowSource"),2);
+                Set(TEXT("BrowDistance"),.12f);
+            }
+        }else if(Type==1)Set(TEXT("BrowOpacity"),1);
+        Mat->PostEditChange();
+        if(Inner.IsValid())Inner->Refresh();
+        GEditor->RedrawLevelEditingViewports();
+    }
+    void FeaturePreset(int Preset){
+        if(GEditor->PlayWorld)return;
+        FScopedTransaction Tx(T(TEXT("Apply hair transparency preset")));
+        TSet<UMaterialInstanceConstant*> Done;
+        for(const auto& Choice:Choices()){
+            auto* Part=Choice.Part.Get();
+            auto* Mat=Part?Cast<UMaterialInstanceConstant>(Part->GetMaterial(Choice.Index)):nullptr;
+            float Role=0;
+            if(!Mat || Done.Contains(Mat) || !Mat->GetScalarParameterValue(FMaterialParameterInfo(TEXT("BrowRole")),Role))continue;
+            int Type=FMath::RoundToInt(Role);
+            if(Type<3 || Type>8)continue;
+            Done.Add(Mat);
+            Mat->Modify();
+            Mat->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(TEXT("BrowOpacity")),RevealStrength(Type,Preset));
+            Mat->PostEditChange();
+        }
+        if(Inner.IsValid())Inner->Refresh();
+        Status=FString::Printf(TEXT("Updated %d assigned eye and brow materials. Select the character root to include attached parts."),Done.Num());
+        GEditor->RedrawLevelEditingViewports();
+    }
+    bool LiveSkin=true;
+    void SyncFaceEdit(UMaterialInstanceConstant* MI){
+        if(!LiveSkin || !MI || MI!=Current() || !IsBody() || !GEditor || GEditor->PlayWorld)return;
+        auto* Root=Target.Get();
+        if(!Root || Root->GetWorld()!=GEditor->GetEditorWorldContext().World())return;
+        TArray<AActor*> Actors;
+        Root->GetAttachedActors(Actors,true,true);
+        Actors.Add(Root);
+        FVRLBatch Job;
+        TArray<UMeshComponent*> Parts;
+        for(auto* Actor:Actors)if(IsValid(Actor)){
+            Job.Groups.Add(Actor,Root);
+            TInlineComponentArray<UMeshComponent*> Meshes(Actor);
+            for(auto* Part:Meshes)if(ModelPart(Part))Parts.Add(Part);
+        }
+        Job.SyncParts(Parts,false,MI);
+    }
     void Write(FName Param,int32 Channel,float V)
     {
         auto* MI=Edited(Param);
@@ -470,6 +543,7 @@ class SPanelTools final : public SCompoundWidget
             MI->SetVectorParameterValueEditorOnly(Info,C);
         }
         MI->PostEditChange();
+        if(FVRLBatch::SharedScalar(Param) || FVRLBatch::LinkedColor(Param))SyncFaceEdit(MI);
         GEditor->RedrawLevelEditingViewports();
     }
 
@@ -590,7 +664,9 @@ class SPanelTools final : public SCompoundWidget
     }
     bool SocketCenters(USkeletalMeshComponent* M,FVector& A,FVector& B){
         auto* Data=M->GetSkeletalMeshRenderData();
-        if(!Data || Data->LODRenderData.IsEmpty() || M->GetComponentSpaceTransforms().IsEmpty())return false;
+        // Pose followers keep their component-space transforms on the leader.
+        auto* PoseSource=M->LeaderPoseComponent.IsValid()?M->LeaderPoseComponent.Get():M;
+        if(!Data || Data->LODRenderData.IsEmpty() || PoseSource->GetComponentSpaceTransforms().IsEmpty())return false;
         auto& L=Data->LODRenderData[0];
         auto* IB=L.MultiSizeIndexContainer.GetIndexBuffer();
         auto* Weights=M->GetSkinWeightBuffer(0);
@@ -626,6 +702,102 @@ class SPanelTools final : public SCompoundWidget
         A=M->GetComponentTransform().TransformPosition(Sum[0]/N[0]);
         B=M->GetComponentTransform().TransformPosition(Sum[1]/N[1]);
         return true;
+    }
+    // Read the exact eye frame used by BodySkin.ush, including manual anchors and FlipForward.
+    FString FitProjection(UVRLFaceFrame* Frame,SVRLFaceCurve* CurveEditor=nullptr,bool* Built=nullptr){
+        auto* M=Cast<USkeletalMeshComponent>(Mesh.Get());
+        auto* MI=Current();
+        const FString Fail=TEXT("Could not measure face. Existing projection kept. Check the face slot, anchors and LOD 0 skin weights.");
+        if(!Frame || !M || !MI || !IsBody() || Frame->Target!=M || !Frame->Refresh())return Fail;
+        const auto& D=M->GetCustomPrimitiveData().Data;
+        if(D.Num()<24)return Fail;
+        auto Axis=[&](int I){return FVector(D[I],D[I+1],D[I+2]);};
+        const FVector Eye=M->Bounds.Origin+Axis(12),R=Axis(16).GetSafeNormal(),F=Axis(20).GetSafeNormal();
+        const FVector Up=FVector::CrossProduct(F,R);
+        const double Span=Axis(16).Size();
+        if(Span<.001 || Up.IsNearlyZero() || Eye.ContainsNaN())return Fail;
+        auto* Data=M->GetSkeletalMeshRenderData();
+        // Pose followers keep their component-space transforms on the leader.
+        auto* PoseSource=M->LeaderPoseComponent.IsValid()?M->LeaderPoseComponent.Get():M;
+        if(!Data || Data->LODRenderData.IsEmpty() || PoseSource->GetComponentSpaceTransforms().IsEmpty())return Fail;
+        auto& L=Data->LODRenderData[0];
+        auto* W=M->GetSkinWeightBuffer(0);
+        if(!W || !W->GetDataVertexBuffer()->GetWeightData() || !L.StaticVertexBuffers.PositionVertexBuffer.GetVertexData())return Fail;
+        TArray<FMatrix44f> Matrices;
+        TArray<FVector3f> P;
+        M->GetCurrentRefToLocalMatrices(Matrices,0);
+        if(Matrices.IsEmpty())return Fail;
+        USkinnedMeshComponent::ComputeSkinnedPositions(M,P,Matrices,L,*W);
+        const FName Head=M->GetBoneIndex(Frame->HeadBone)!=INDEX_NONE ? Frame->HeadBone : M->GetSocketBoneName(Frame->HeadBone);
+        const int32 Root=M->GetBoneIndex(Head);
+        const double Pivot=FVector::DotProduct(M->GetSocketLocation(Frame->HeadBone)-Eye,F)/Span;
+        TArray<float> X,Y,Z;
+        TMap<uint32,FVector3f> Points;
+        for(const auto& S:L.RenderSections){
+            if(S.MaterialIndex!=Slot || S.bDisabled || !S.NumTriangles)continue;
+            TSet<int32> HeadBones;
+            for(int32 Bone:S.BoneMap)
+                if(Bone==Root || M->BoneIsChildOf(M->GetBoneName(Bone),Head))HeadBones.Add(Bone);
+            for(uint32 I=S.BaseVertexIndex;I<S.BaseVertexIndex+S.NumVertices;++I){
+                if(!P.IsValidIndex(I) || I>=W->GetNumVertices())return Fail;
+                const FVector Delta=(M->GetComponentTransform().TransformPosition(FVector(P[I]))-Eye)/Span;
+                if(Delta.ContainsNaN())continue;
+                const float U=Delta|R,V=Delta|Up,Depth=Delta|F;
+                if(FMath::Abs(U)>5 || FMath::Abs(V)>5 || Depth<FMath::Clamp(Pivot-.2,-3.,-.55))continue;
+                if(Root!=INDEX_NONE){
+                    uint32 Total=0,Influence=0;
+                    for(uint32 J=0;J<W->GetMaxBoneInfluences();++J){
+                        uint32 Weight=W->GetBoneWeight(I,J);
+                        if(!Weight)continue;
+                        int32 K=W->GetBoneIndex(I,J);
+                        Total+=Weight;
+                        if(S.BoneMap.IsValidIndex(K) && HeadBones.Contains(S.BoneMap[K]))Influence+=Weight;
+                    }
+                    if(!Total || Influence*2<Total)continue;
+                }
+                X.Add(U);Y.Add(V);Z.Add(Depth);
+                if(CurveEditor)Points.Add(I,FVector3f(U,V,Depth));
+            }
+        }
+        if(X.Num()<24)return Fail;
+        X.Sort();Y.Sort();Z.Sort();
+        // Trim isolated outliers and reserve the shader's outer 7% feather on each side.
+        const int32 Lo=X.Num()/100,Hi=X.Num()-1-Lo;
+        if(X[Lo]>-.35f || X[Hi]<.35f || Y[Lo]>-.25f || Y[Hi]<.12f)return Fail;
+        const float Width=(X[Hi]-X[Lo])/.80f,Height=(Y[Hi]-Y[Lo])/.80f;
+        const float SX=(X[Hi]+X[Lo])*.5f,SY=(Y[Hi]+Y[Lo])*.5f;
+        if(CurveEditor){
+            auto* IB=L.MultiSizeIndexContainer.GetIndexBuffer();
+            if(!IB)return Fail;
+            FVRLFaceProfile Profile((X[Hi]-X[Lo])*.5f,Y[Lo]);
+            for(const auto& S:L.RenderSections){
+                if(S.MaterialIndex!=Slot || S.bDisabled)continue;
+                for(uint32 J=S.BaseIndex;J<S.BaseIndex+S.NumTriangles*3;J+=3){
+                    auto* A=Points.Find(IB->Get(J));
+                    auto* B=Points.Find(IB->Get(J+1));
+                    auto* C=Points.Find(IB->Get(J+2));
+                    if(A && B && C)Profile.Triangle(*A,*B,*C);
+                }
+            }
+            FVRLFaceBoundary Proposed;
+            if(!Profile.Build(Read(TEXT("FaceWidth"),-1),Read(TEXT("FaceHeight"),-1),
+                    Read(TEXT("FaceShiftX"),-1),Read(TEXT("FaceShiftY"),-1),Proposed))
+                return TEXT("Curve unchanged. Refit the projection and check that the selected slot covers the nose and cheeks.");
+            Proposed.Smoothness=CurveEditor->Curve.Smoothness;
+            CurveEditor->Replace(Proposed);
+            if(Built)*Built=true;
+            return TEXT("Anatomical curve ready. Edit the points or use Undo Edit. Generate and assign Face SDF to apply.");
+        }
+        // Full depth weight begins at FaceDepth - 0.12 * FaceWidth.
+        const float Depth=FMath::Clamp(Z[Lo]+Width*.1f,-3.f,0.f);
+        if(Width>14 || Height>14 || FMath::Abs(SX)>3 || FMath::Abs(SY)>3)return Fail;
+        MI->Modify();
+        auto Set=[&](const TCHAR* Key,float Value){MI->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(Key),Value);};
+        Set(TEXT("FaceWidth"),Width);Set(TEXT("FaceHeight"),Height);
+        Set(TEXT("FaceShiftX"),SX);Set(TEXT("FaceShiftY"),SY);Set(TEXT("FaceDepth"),Depth);
+        MI->PostEditChange();
+        GEditor->RedrawLevelEditingViewports();
+        return FString::Printf(TEXT("Auto fit %.2f x %.2f eye spans from %d vertices. Check Face Coverage, then Save All."),Width,Height,X.Num());
     }
     void ManualFace(bool UV){
         SyncAnchors();
@@ -676,7 +848,7 @@ class SPanelTools final : public SCompoundWidget
         MI->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(TEXT("FaceEnabled")),1.f);
         if(Read(TEXT("FaceWeight"),-1)<=0)MI->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(TEXT("FaceWeight")),1);
         MI->PostEditChange();GEditor->RedrawLevelEditingViewports();
-        Status=TEXT("Calibrated in head space. Check Face Coverage and Face SDF. Save All to keep the binding.");
+        Status=FitProjection(Frame);
     }
     void BindFace()
     {
@@ -706,10 +878,10 @@ class SPanelTools final : public SCompoundWidget
         Current()->Modify();
         Current()->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(TEXT("FaceEnabled")),1.f);
         Current()->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(TEXT("FaceWeight")),1.f);
-        Current()->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(TEXT("VerticalInfluence")),1.f);
         Current()->PostEditChange();
         GEditor->RedrawLevelEditingViewports();
         Status=FString::Printf(TEXT("Tracking %s | %s / %s. Save All to keep the binding."),*Frame->HeadBone.ToString(),*Frame->LeftEye.ToString(),*Frame->RightEye.ToString());
+        Status+=TEXT(" | ");Status+=FitProjection(Frame);
     }
     UVRLFaceFrame* FaceFrame() const
     {
@@ -1048,6 +1220,36 @@ class SPanelTools final : public SCompoundWidget
         if(IsBody())Current()->GetTextureParameterValue(FMaterialParameterInfo(TEXT("ProjectedSDF")),Tex);
         return Cast<UTexture2D>(Tex);
     }
+    void LinkMouth(UVRLFaceFrame* Link){
+        FVRLFaceBoundary Boundary;
+        if(Boundary.Load(FaceTexture())){
+            Link->LipCenter=Boundary.Detail.Height;
+            Link->LipSpan=Boundary.Detail.Width;
+        }
+        const int Count=Link->DetectMouth();
+        Link->Refresh();
+        Status=FString::Printf(TEXT("%d mouth shapes detected. Use an animated face or Debug Mouth Preview."),Count);
+    }
+    void PreviewSpeech(){
+        auto* Link=FaceFrame();
+        if(!Link || GEditor->PlayWorld || !Link->DynamicFacialSDF)return;
+        Link->DetectMouth();
+        FName Name=Link->PreviewMouthName();
+        if(Name.IsNone()){Status=TEXT("No supported mouth morph found.");return;}
+        TWeakObjectPtr<USkeletalMeshComponent> Part=Link->Target;
+        const bool Had=Part->GetMorphTargetCurves().Contains(Name);
+        const float Old=Part->GetMorphTarget(Name);
+        Status=TEXT("Preview: ")+Name.ToString();
+        TWeakObjectPtr<UVRLFaceFrame> Frame=Link;
+        FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateLambda([Frame,Part,Name,Had,Old,Start=FPlatformTime::Seconds(),Last=Old](float)mutable{
+            if(!Frame.IsValid() || !Part.IsValid() || Frame->Target!=Part.Get() || !FMath::IsNearlyEqual(Part->GetMorphTarget(Name),Last))return false;
+            const float T=FMath::Min(1.f,float(FPlatformTime::Seconds()-Start)*.5f);
+            Last=T>=1?Old:FMath::Lerp(Old,1.f,FMath::Sin(PI*T));
+            Frame->PreviewMouthWeight(Name,Last,T>=1 && !Had);
+            if(GEditor)GEditor->RedrawLevelEditingViewports();
+            return T<1;
+        }));
+    }
     void AssignFaceSDF(UTexture2D* Tex){
         if(!IsBody()){Status=TEXT("Select a Body Skin material instance first.");return;}
         if(!Tex)Tex=LoadObject<UTexture2D>(nullptr,TEXT("/VRLStylized/Core/T_VRLFaceSDF.T_VRLFaceSDF"));
@@ -1061,6 +1263,7 @@ class SPanelTools final : public SCompoundWidget
         if(Read(TEXT("FaceWeight"),-1)<=0)MI->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(TEXT("FaceWeight")),1.f);
         MI->PostEditChange();
         GEditor->RedrawLevelEditingViewports();
+        if(auto* Link=FaceFrame();Link && Link->DynamicFacialSDF){Link->Modify();LinkMouth(Link);}
         Status=TEXT("Assigned ")+Tex->GetPathName()+TEXT(". Save All to keep changes.");
     }
     void GenerateFaceSDF(const FVRLFaceBoundary& Boundary){
@@ -1093,6 +1296,7 @@ class SPanelTools final : public SCompoundWidget
         MI->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(TEXT("RampStrength")),Tex?1.f:0.f);
         MI->PostEditChange();
         GEditor->RedrawLevelEditingViewports();
+        SyncFaceEdit(MI);
         Status=Tex?TEXT("Ramp assigned. Save All to keep the material assignment."):TEXT("Ramp cleared.");
     }
     UTexture2D* NewRamp(bool Copy){
@@ -1428,7 +1632,7 @@ public:
             if(!Save && GConfig->GetString(TEXT("VRLSkin"),*N.ToString(),S,GEditorPerProjectIni) && C.InitFromString(S)) MI->SetVectorParameterValueEditorOnly(FMaterialParameterInfo(N),C);
         }
         if(Save) GConfig->Flush(false,GEditorPerProjectIni);
-        else {MI->PostEditChange();GEditor->RedrawLevelEditingViewports();}
+        else {MI->PostEditChange();SyncFaceEdit(MI);GEditor->RedrawLevelEditingViewports();}
         Status=Save?TEXT("Saved one local skin preset."):TEXT("Applied saved skin parameters.");
     }
 public:
@@ -1602,18 +1806,23 @@ public:
                     .OnClicked_Lambda([this,Key,Color](){
                         TWeakObjectPtr<UMaterialInstanceConstant> MI=Edited(Key);
                         const float Alpha=Color().A;
-                        FColorPickerArgs Args(Color(),FOnLinearColorValueChanged::CreateLambda([MI,Key,Alpha](FLinearColor C){
+                        const bool LiveColor=LiveSkin && IsBody() && FVRLBatch::LinkedColor(Key);
+                        TWeakPtr<SPanelTools> Weak=SharedThis(this);
+                        auto Commit=[Weak,MI,Key,Alpha](FLinearColor C){
                             if(!MI.IsValid()) return;
                             if(Key!=TEXT("BaseTint"))C.A=Alpha;
                             FScopedTransaction Tx(T(TEXT("Change Toon Color")));
                             MI->Modify();
                             MI->SetVectorParameterValueEditorOnly(FMaterialParameterInfo(Key),C);
                             MI->PostEditChange();
+                            if(auto Panel=Weak.Pin();Panel && FVRLBatch::LinkedColor(Key))Panel->SyncFaceEdit(MI.Get());
                             GEditor->RedrawLevelEditingViewports();
-                        }));
+                        };
+                        FColorPickerArgs Args(Color(),FOnLinearColorValueChanged::CreateLambda(Commit));
+                        if(LiveColor)Args.OnColorPickerCancelled=FOnColorPickerCancelled::CreateLambda(Commit);
                         Args.ParentWidget=AsShared();
                         Args.bUseAlpha=Key==TEXT("BaseTint");
-                        Args.bOnlyRefreshOnOk=true;
+                        Args.bOnlyRefreshOnOk=!LiveColor;
                         OpenColorPicker(Args);
                         return FReply::Handled();
                     })[SNew(SColorBlock).Color_Lambda(Color).Size(FVector2D(80,16))]]];
@@ -1662,9 +1871,21 @@ public:
             }
         });
         Box->AddSlot().AutoHeight()[Results];
+        Section(0,TEXT("Automatic Character Setup"),TEXT("auto detect skin face hair eye cloth setup"));
+        Help(TEXT("Select one character root. Preview material and slot names first. Setup converts recognized slots, syncs skin and assigns hair, eye and cloth shading. Unknown slots and conflicting backups stay unchanged. Use dedicated slots for eyes. Shared atlases need manual UV masks."));
+        Button(TEXT("Preview Detected Slots"),[this](){Batch(EVRLBatch::Inspect);});
+        Button(TEXT("Apply Automatic Character Setup"),[this](){Batch(EVRLBatch::Setup);});
+        Help(TEXT("Check the result before Save All. Calibrate Face SDF separately. Enable Hair Transparency in Rendering for dedicated bangs and eye features."));
         Section(0,TEXT("Apply Toon"),TEXT("model setup batch convert original restore comparison cool warm body"));
-        Help(TEXT("A pinned root includes its attached meshes. Unpin to use all selected Outliner roots. Opaque and masked slots share one new instance per source. Transparent, empty and unsupported slots stay unchanged."));
+        Help(TEXT("A pinned root includes its attached meshes. Unpin to use all selected Outliner roots. Opaque, Masked and Translucent slots share one instance per source. Translucent opacity uses Albedo alpha multiplied by Base Tint alpha. Check separate opacity maps manually."));
         Button(TEXT("Apply Toon to selected models"),[this](){Batch(EVRLBatch::Apply);});
+        Help(TEXT("Skin detection uses material and slot names. Select one attached root per character. Apply upgrades matching Toon slots to Body Skin and syncs shading from the calibrated face, named face or first skin. Shared material edits affect other users of that asset."));
+        Button(TEXT("Sync Skin Parameters"),[this](){Batch(EVRLBatch::Sync);});
+        Box->AddSlot().AutoHeight().Padding(2)[SNew(SCheckBox)
+            .IsChecked_Lambda([this](){return LiveSkin?ECheckBoxState::Checked:ECheckBoxState::Unchecked;})
+            .OnCheckStateChanged_Lambda([this](ECheckBoxState V){LiveSkin=V==ECheckBoxState::Checked;})
+            [SNew(STextBlock).Text(T(TEXT("Live Skin Sync")))]];
+        Help(TEXT("Pin one character root and edit its face in this panel. Body Skin follows face lighting, ramp and softness. Albedo, masks, SDF and eyes stay local. Use separate instances per character. Sync Skin Parameters also works with live edits off."));
         Help(TEXT("Compare model (keep settings). Toon and Cool / Warm also convert eligible new slots. Style changes affect shared instances."));
         auto CompareRow=SNew(SHorizontalBox);
         Box->AddSlot().AutoHeight()[CompareRow];
@@ -1846,20 +2067,36 @@ public:
         Help(TEXT("Black pixels stay dark. A white map lights the entire material. For a halo, enable Rendering > Stylized Bloom > Emission Only. Set Contribution to zero to keep the surface bright without feeding that halo."));
         Box=EmissionParent;
         Section(1,TEXT("Hair Transparency"),TEXT("eyebrows bangs reveal UV region picker"));
-        Help(TEXT("Enable Rendering > Hair Transparency. Assign Bangs to the fringe and Feature to the eyebrow slot. Only overlapping pixels are blended."));
-        BrowOptions(TEXT("BrowRole"),TEXT("Role"),{TEXT("Off"),TEXT("Bangs"),TEXT("Feature")});
+        Help(TEXT("Enable Rendering > Hair Transparency. Set fringe slots to Bangs. Choose one feature per dedicated material. For a shared atlas, select UV Regions or Painted Mask before saving."));
+        const TCHAR* Types[]={TEXT("Off"),TEXT("Bangs"),TEXT("Feature"),TEXT("Eyebrow"),TEXT("Eyelash"),TEXT("Eyeliner"),TEXT("Iris"),TEXT("Highlight"),TEXT("Sclera")};
+        for(int Row=0;Row<3;Row++){
+            auto Buttons=SNew(SHorizontalBox);
+            Box->AddSlot().AutoHeight()[Buttons];
+            for(int I=Row*3;I<Row*3+3;I++)
+                Buttons->AddSlot().FillWidth(1)[SNew(SButton).Text(T(Types[I]))
+                    .ButtonColorAndOpacity_Lambda([this,I](){return FMath::RoundToInt(Read(TEXT("BrowRole"),-1))==I?FSlateColor(FLinearColor(.15f,.4f,.72f)):FSlateColor(FLinearColor::White);})
+                    .OnClicked_Lambda([this,I](){SetFeatureType(I);return FReply::Handled();})];
+        }
+        Help(TEXT("Presets change visibility on all named features under the target. Bangs strength multiplies every feature. Feature keeps the original UV and mask workflow."));
+        auto FeatureLooks=SNew(SHorizontalBox);
+        Box->AddSlot().AutoHeight()[FeatureLooks];
+        const TCHAR* Titles[]={TEXT("Subtle"),TEXT("Anime"),TEXT("Strong")};
+        for(int I=0;I<3;I++)FeatureLooks->AddSlot().FillWidth(1)[SNew(SButton).Text(T(Titles[I])).OnClicked_Lambda([this,I](){FeaturePreset(I);return FReply::Handled();})];
         auto RevealBox=Box;
         auto RevealGroup=[this,&Box,RevealBox](int32 Role,int32 Source=-1){
             Box=SNew(SVerticalBox).Visibility_Lambda([this,Role,Source](){
-                return FMath::RoundToInt(Read(TEXT("BrowRole"),-1))==Role && (Source<0 || FMath::RoundToInt(Read(TEXT("BrowSource"),-1))==Source)?EVisibility::Visible:EVisibility::Collapsed;
+                const int Type=FMath::RoundToInt(Read(TEXT("BrowRole"),-1));
+                return (Role==2?Type>=2:Role==3?Type>=3:Type==Role) && (Source<0 || FMath::RoundToInt(Read(TEXT("BrowSource"),-1))==Source)?EVisibility::Visible:EVisibility::Collapsed;
             });
             RevealBox->AddSlot().AutoHeight()[Box];
         };
         RevealGroup(1);
-        Field(TEXT("Feature Visibility"),TEXT("BrowOpacity"),0,1);
-        Help(TEXT("White allows brows through. Black blocks them. Empty includes the entire material."));
+        Field(TEXT("Bangs Strength"),TEXT("BrowOpacity"),0,1);
+        Help(TEXT("White allows features through. Black blocks them. Empty includes the entire material."));
         Button(TEXT("Use Selected Bangs Mask (R)"),[this](){AssignSurfaceTexture(TEXT(""),TEXT("BrowMask"));});
         Button(TEXT("Clear Bangs Mask"),[this](){AssignSurfaceTexture(TEXT("White"),TEXT("BrowMask"));});
+        RevealGroup(3);
+        Field(TEXT("Feature Visibility"),TEXT("BrowOpacity"),0,1);
         RevealGroup(2);
         BrowOptions(TEXT("BrowSource"),TEXT("Feature Source"),{TEXT("UV Regions"),TEXT("Painted Mask"),TEXT("Dedicated Mesh")});
         RevealGroup(2,0);
@@ -1874,11 +2111,11 @@ public:
             }
         }
         RevealGroup(2,1);
-        Help(TEXT("Select a linear mask with white brows on black. An empty mask reveals nothing."));
+        Help(TEXT("Select a linear mask with white features on black. An empty mask reveals nothing."));
         Button(TEXT("Use Selected Brow Mask (R)"),[this](){AssignSurfaceTexture(TEXT(""),TEXT("FeatureMask"));});
         Button(TEXT("Clear Brow Mask"),[this](){AssignSurfaceTexture(TEXT("White"),TEXT("FeatureMask"));});
         RevealGroup(2,2);
-        Help(TEXT("Only for a material used exclusively by eyebrows. Never use this on a shared face material."));
+        Help(TEXT("Only use this for an isolated feature slot. Use UV Regions or Painted Mask on a shared face material."));
         RevealGroup(2);
         Swatch(TEXT("Feature Tint"),TEXT("BrowTint"));
         Field(TEXT("Maximum Gap"),TEXT("BrowDistance"),.001f,.5f);
@@ -2060,7 +2297,7 @@ public:
         Box=SNew(SVerticalBox).Visibility_Lambda([this](){return Read(TEXT("BodyShading"),-1)<1.5f?EVisibility::Visible:EVisibility::Collapsed;});
         BodyParent->AddSlot().AutoHeight()[Box];
         Field(TEXT("Body Shadow Softness"),TEXT("BodySoftness"),.001f,.5f);
-        Help(TEXT("Auto matches clean face lighting on shared two-socket skin materials. Choose Match Face for separate skin materials. Matched areas skip cast shadows and MatCap."));
+        Help(TEXT("Auto matches clean face lighting on shared two-socket skin materials. Live Skin Sync selects Match Face for separate body materials when Clean Face Lighting is on. Matched areas skip cast shadows and MatCap."));
         Box=BodyParent;
         Field(TEXT("Contact Shadow Receive"),TEXT("ContactReceive"),0,1);
         Field(TEXT("Shadow ramp position"),TEXT("RampStart"),0,1,-1,true);
@@ -2365,6 +2602,12 @@ public:
         Field(TEXT("Shadow ramp position"),TEXT("FaceRampPoint"),0,1,-1,true);
         Box=SharedFace;
         Button(TEXT("Calibrate from eye bones"),[this](){BindFace();AnchorMesh.Reset();});
+        Button(TEXT("Refit Face Projection"),[this](){
+            if(GEditor->PlayWorld || !IsBody() || !FaceFrame()){Status=TEXT("Calibrate a Body Skin face in edit mode first.");return;}
+            FScopedTransaction Tx(T(TEXT("Refit Face Projection")));
+            Status=FitProjection(FaceFrame());
+        });
+        Help(TEXT("Calibration fits the selected face slot in a neutral pose. Refit updates width, height and shifts on this material without changing the anchors. Shared instances affect every user."));
         Help(TEXT("Head Calibration / Use a neutral pose. Select bones or sockets below. Optional eye marker actors override the bone selection. Up uses the mesh Z axis unless a reference actor is assigned."));
         for(int I=0;I<3;I++){
             Box->AddSlot().AutoHeight().Padding(2)[SNew(SHorizontalBox)
@@ -2399,7 +2642,52 @@ public:
         Help(TEXT("Face SDF generator   /   Shadow boundary"));
         Help(TEXT("X runs from chin to forehead. Y moves the boundary from left to right. Drag points, double-click to add, right-click to remove. The grayscale preview shows the draft, not the assigned texture."));
         auto BoundaryEditor=SNew(SVRLFaceCurve);
+        Button(TEXT("Generate and Apply Anatomical SDF"),[this,BoundaryEditor](){
+            if(GEditor->PlayWorld || !IsBody() || !FaceFrame()){Status=TEXT("Calibrate the face skin in edit mode first.");return;}
+            bool Built=false;
+            Status=FitProjection(FaceFrame(),&BoundaryEditor.Get(),&Built);
+            if(Built)GenerateFaceSDF(BoundaryEditor->Curve);
+        });
+        Help(TEXT("Generate and Apply creates a new texture immediately. Save All to keep it. For manual changes, preview the curve below before baking."));
+        Button(TEXT("Preview Anatomical Curve Only"),[this,BoundaryEditor](){
+            if(GEditor->PlayWorld || !IsBody() || !FaceFrame()){Status=TEXT("Calibrate the face skin in edit mode first.");return;}
+            Status=FitProjection(FaceFrame(),&BoundaryEditor.Get());
+        });
+        Help(TEXT("Use a neutral expression. Calibrate first, then build a curve from the nose and cheeks. Drag points to refine it. The assigned texture stays unchanged until you generate a new one."));
         Box->AddSlot().AutoHeight().Padding(2)[BoundaryEditor];
+        Box->AddSlot().AutoHeight().Padding(2)[SNew(SHorizontalBox)
+            +SHorizontalBox::Slot()[SNew(STextBlock).Text(T(TEXT("Contour Smoothness")))]
+            +SHorizontalBox::Slot()[SNew(SSpinBox<float>).MinValue(0.f).MaxValue(1.f).Delta(.01f)
+                .Value_Lambda([BoundaryEditor](){return BoundaryEditor->Curve.Smoothness;})
+                .OnBeginSliderMovement_Lambda([BoundaryEditor](){BoundaryEditor->Remember();})
+                .OnValueChanged_Lambda([BoundaryEditor](float V){BoundaryEditor->SetSmoothness(V);})
+                .OnValueCommitted_Lambda([BoundaryEditor](float V,ETextCommit::Type){if(V!=BoundaryEditor->Curve.Smoothness){BoundaryEditor->Remember();BoundaryEditor->SetSmoothness(V);}})]];
+        Help(TEXT("Load Curve first to edit an existing SDF. Cyan shows manual points, gold shows the smoothed contour. Zero follows the original curve. Generate to apply the shape. Shadow Softness changes the transition live."));
+        Button(TEXT("Fit Facial Details to Draft"),[this,BoundaryEditor](){
+            if(GEditor->PlayWorld || !IsBody() || !FaceFrame()){Status=TEXT("Calibrate a face first.");return;}
+            auto Sample=SNew(SVRLFaceCurve);
+            bool Built=false;
+            Status=FitProjection(FaceFrame(),&Sample.Get(),&Built);
+            if(Built){
+                auto Draft=BoundaryEditor->Curve;
+                Draft.Detail=Sample->Curve.Detail;
+                Draft.NoseHeight=Sample->Curve.NoseHeight;
+                Draft.Center=Sample->Curve.Center;
+                BoundaryEditor->Replace(Draft);
+                Status=Draft.Detail.Lips>0?TEXT("Details fitted. Original control points retained. Generate to apply."):TEXT("No reliable lip crease. Set Lip Height and Lip Definition manually.");
+            }
+        });
+        Help(TEXT("Fit details in a neutral pose. Lip Height runs from chin to forehead. Lip Width controls the vertical extent of both lips. Zero lip or chin definition removes that detail. Nose Definition 1 preserves the original nose. Generate to apply."));
+        for(int I=0;I<5;++I){
+            const TCHAR* Labels[]={TEXT("Nose Definition"),TEXT("Lip Definition"),TEXT("Lip Height"),TEXT("Lip Width"),TEXT("Chin Definition")};
+            Box->AddSlot().AutoHeight().Padding(2)[SNew(SHorizontalBox)
+                +SHorizontalBox::Slot()[SNew(STextBlock).Text(T(Labels[I]))]
+                +SHorizontalBox::Slot()[SNew(SSpinBox<float>).MinValue(I==3?.005f:0.f).MaxValue(I==3?.08f:I==2?1.f:2.f).Delta(I==2 || I==3?.001f:.01f)
+                    .Value_Lambda([BoundaryEditor,I](){return BoundaryEditor->Curve.Detail.Control(I);})
+                    .OnBeginSliderMovement_Lambda([BoundaryEditor](){BoundaryEditor->Remember();})
+                    .OnValueChanged_Lambda([BoundaryEditor,I](float V){BoundaryEditor->SetDetail(I,V);})
+                    .OnValueCommitted_Lambda([BoundaryEditor,I](float V,ETextCommit::Type){if(V!=BoundaryEditor->Curve.Detail.Control(I)){BoundaryEditor->Remember();BoundaryEditor->SetDetail(I,V);}})]];
+        }
         auto Inputs=SNew(SHorizontalBox);
         Box->AddSlot().AutoHeight()[Inputs];
         for(int I=0;I<3;I++){
@@ -2420,17 +2708,56 @@ public:
                 else Status=TEXT("No stored curve. Use Reset Curve for the built-in shape.");
                 return FReply::Handled();})]];
         Button(TEXT("Generate and assign Face SDF"),[this,BoundaryEditor](){GenerateFaceSDF(BoundaryEditor->Curve);});
-        Help(TEXT("Each generation creates a new 256 x 256 texture in VRL/FaceSDF. All users of this material instance share the change. Save All to keep it. Load Curve reads the assigned asset after switching characters."));
+        Help(TEXT("Each generation creates a new 512 x 512 half-float texture in VRL/FaceSDF. All users of this material instance share the change. Save All to keep it. Load Curve reads the assigned asset after switching characters."));
         Field(TEXT("Shadow softness"),TEXT("FaceSoftness"),.001f,.25f,-1,true);
         Help(TEXT("Match Material Shadows uses the shared palette. Set the face ramp position here and the body ramp position under Shadows & Boundary."));
-        Field(TEXT("Projection Width"),TEXT("FaceWidth"),.5f,6,-1,true);
-        Field(TEXT("Projection Height"),TEXT("FaceHeight"),.5f,6,-1,true);
-        Field(TEXT("Horizontal Shift"),TEXT("FaceShiftX"),-2,2,-1,true);
-        Field(TEXT("Vertical Shift"),TEXT("FaceShiftY"),-2,2,-1,true);
-        Field(TEXT("Depth Shift"),TEXT("FaceDepth"),-2,2,-1,true);
+        Field(TEXT("Projection Width"),TEXT("FaceWidth"),.5f,14,-1,true);
+        Field(TEXT("Projection Height"),TEXT("FaceHeight"),.5f,14,-1,true);
+        Field(TEXT("Horizontal Shift"),TEXT("FaceShiftX"),-3,3,-1,true);
+        Field(TEXT("Vertical Shift"),TEXT("FaceShiftY"),-3,3,-1,true);
+        Field(TEXT("Depth Shift"),TEXT("FaceDepth"),-3,3,-1,true);
         Field(TEXT("Shadow strength"),TEXT("FaceWeight"),0,1);
         Field(TEXT("Shadow offset"),TEXT("FaceOffset"),-.5f,.5f);
         Field(TEXT("Vertical Influence"),TEXT("VerticalInfluence"),0,1);
+        Section(2,TEXT("Dynamic Facial SDF"),TEXT("mouth speech lips jaw morph viseme animation"));
+        Help(TEXT("Select a calibrated face. Use an anatomical SDF with lip detail. Play a clip with mouth morphs or use the two-second preview. Save the level to keep settings."));
+        Box->AddSlot().AutoHeight()[SNew(SCheckBox)
+            .IsEnabled_Lambda([this](){return FaceFrame() && !GEditor->PlayWorld;})
+            .IsChecked_Lambda([this](){auto* F=FaceFrame();return F && F->DynamicFacialSDF?ECheckBoxState::Checked:ECheckBoxState::Unchecked;})
+            .OnCheckStateChanged_Lambda([this](ECheckBoxState V){
+                if(auto* F=FaceFrame()){
+                    FScopedTransaction Tx(T(TEXT("Toggle Dynamic Facial SDF")));
+                    F->Modify();F->DynamicFacialSDF=V==ECheckBoxState::Checked;
+                    if(F->DynamicFacialSDF)LinkMouth(F);else F->Refresh();
+                }
+            })[SNew(STextBlock).Text(T(TEXT("Enable Dynamic Facial SDF")))]];
+        Button(TEXT("Auto Detect Morph Targets"),[this](){
+            if(auto* F=FaceFrame();F && !GEditor->PlayWorld){FScopedTransaction Tx(T(TEXT("Detect mouth shapes")));F->Modify();LinkMouth(F);}
+            else Status=TEXT("Select a calibrated face in edit mode.");
+        });
+        Box->AddSlot().AutoHeight()[SNew(STextBlock).Text_Lambda([this](){
+            auto* F=FaceFrame();return F?T(FString::Printf(TEXT("%d mouth shapes | Preview: %s"),F->MouthCount(),*F->PreviewMouthName().ToString())):T(TEXT("Calibrate Face SDF first."));
+        })];
+        auto MouthField=[this,&Box](const TCHAR* Label,float UVRLFaceFrame::*Key,float Max){
+            Box->AddSlot().AutoHeight()[SNew(SHorizontalBox)
+                +SHorizontalBox::Slot()[SNew(STextBlock).Text(T(Label))]
+                +SHorizontalBox::Slot()[SNew(SSpinBox<float>).MinValue(0.f).MaxValue(Max).Delta(.005f)
+                    .IsEnabled_Lambda([this](){auto* F=FaceFrame();return F && F->DynamicFacialSDF && !GEditor->PlayWorld;})
+                    .Value_Lambda([this,Key](){auto* F=FaceFrame();return F?F->*Key:0.f;})
+                    .OnBeginSliderMovement_Lambda([this](){Drag=MakeUnique<FScopedTransaction>(T(TEXT("Adjust mouth motion")));})
+                    .OnEndSliderMovement_Lambda([this](float){Drag.Reset();})
+                    .OnValueChanged_Lambda([this,Key](float V){
+                        if(auto* F=FaceFrame();F && F->*Key!=V){
+                            FScopedTransaction Tx(T(TEXT("Edit mouth motion")),!Drag.IsValid());
+                            F->Modify();F->*Key=V;F->Refresh();
+                        }
+                    })]];
+        };
+        MouthField(TEXT("Lip Motion Strength"),&UVRLFaceFrame::LipMotionStrength,2);
+        MouthField(TEXT("Lip Volume"),&UVRLFaceFrame::LipVolume,2);
+        MouthField(TEXT("Jaw Influence"),&UVRLFaceFrame::JawInfluence,2);
+        MouthField(TEXT("Expression Smoothing (s)"),&UVRLFaceFrame::ExpressionSmoothing,.3f);
+        Button(TEXT("Debug Mouth Preview"),[this](){PreviewSpeech();});
         Section(3,TEXT("Stylized Lighting Controller"),TEXT("key directional sun fill rim studio daylight sunset night real-time cast shadow depth bias"));
         FDetailsViewArgs LightArgs;
         LightArgs.bAllowSearch=false;
@@ -2542,7 +2869,7 @@ public:
             .IsChecked_Lambda([this](){return Inner.IsValid() && Inner->bHairTransparency ? ECheckBoxState::Checked:ECheckBoxState::Unchecked;})
             .OnCheckStateChanged_Lambda([this](ECheckBoxState V){ToggleScreenEffect(&AVRLInnerOutline::bHairTransparency,V);})
             [SNew(STextBlock).Text(T(TEXT("Hair Transparency")))]];
-        Help(TEXT("In Material > Hair Transparency assign Bangs to the fringe and Feature to the brows. Set Inner Outline > Debug View to Final. Save the level to keep changes."));
+        Help(TEXT("In Material > Hair Transparency assign Bangs to the fringe and a feature type to each eye or brow slot. Set Inner Outline > Debug View to Final. Save the level to keep changes."));
         Section(4,TEXT("Contact Shadow"),TEXT("depth ray collar shadow"));
         Box->AddSlot().AutoHeight()[SNew(SCheckBox)
             .IsChecked_Lambda([this](){return Inner.IsValid() && Inner->bContactShadow ? ECheckBoxState::Checked:ECheckBoxState::Unchecked;})
@@ -2799,10 +3126,53 @@ public:
                 if(!IsBody()) continue;
                 BindFace();
                 UE_LOG(LogTemp,Display,TEXT("VRLF %s"),*Status);
+                if(FParse::Param(FCommandLine::Get(),TEXT("VRLAnatomyTest"))){
+                    auto TestCurve=SNew(SVRLFaceCurve);
+                    const FString Message=FitProjection(FaceFrame(),&TestCurve.Get());
+                    UE_LOG(LogTemp,Display,TEXT("VRL anatomy %s %s"),*Message,*TestCurve->Curve.Serialize());
+                    if(TestCurve->Curve.Keys.Num()==9 && Current()->IsAsset() && FParse::Param(FCommandLine::Get(),TEXT("VRLBakeFaceFixture"))){
+                        GenerateFaceSDF(TestCurve->Curve);
+                    }else if(TestCurve->Curve.Keys.Num()==9){
+                        auto* Temp=NewObject<UTexture2D>(GetTransientPackage(),NAME_None,RF_Transient);
+                        TestCurve->Curve.Bake(Temp);
+                        AssignFaceSDF(Temp);
+                    }
+                }
                 Preview(7);
                 break;
             }
         }
+#if WITH_DEV_AUTOMATION_TESTS
+        if(FParse::Param(FCommandLine::Get(),TEXT("VRLLiveSkinTest"))){
+            UseSelected();
+            Pinned=true;
+            Batch(EVRLBatch::Sync);
+            for(auto Item:Choices()){
+                Pick(Item);
+                if(!IsBody() || Read(TEXT("FaceWeight"),-1)<=0)continue;
+                auto ReadBody=[this](){
+                    for(auto Other:Choices()){
+                        auto* Mat=Other.Part->GetMaterial(Other.Index);
+                        float Value=0;
+                        if(Mat!=Current() && FVRLBatch::SkinBase(Mat) && Mat->GetScalarParameterValue(FMaterialParameterInfo(TEXT("BodySoftness")),Value))return Value;
+                    }
+                    return -1.f;
+                };
+                float Initial=Read(TEXT("FaceSoftness"),-1);
+                if(!FMath::IsNearlyEqual(Initial,ReadBody()))break;
+                Drag=MakeUnique<FScopedTransaction>(T(TEXT("Test linked face shading")));
+                Write(TEXT("FaceSoftness"),-1,.121f);
+                bool First=FMath::IsNearlyEqual(ReadBody(),.121f);
+                Write(TEXT("FaceSoftness"),-1,.153f);
+                bool Second=FMath::IsNearlyEqual(ReadBody(),.153f);
+                Drag.Reset();
+                GEditor->UndoTransaction();
+                bool Undo=FMath::IsNearlyEqual(Initial,ReadBody()) && FMath::IsNearlyEqual(Initial,Read(TEXT("FaceSoftness"),-1));
+                UE_LOG(LogTemp,Display,TEXT("LiveSkin drag %d %d undo %d initial %f"),First,Second,Undo,Initial);
+                break;
+            }
+        }
+#endif
         if(FParse::Param(FCommandLine::Get(),TEXT("VRLPanelTest")))
         {
             UseSelected();

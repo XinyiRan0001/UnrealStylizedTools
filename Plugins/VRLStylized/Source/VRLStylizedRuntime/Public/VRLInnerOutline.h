@@ -84,6 +84,8 @@ public:
     UPROPERTY(EditAnywhere, Category="Stylized Color Grading",meta=(DisplayName="Color Balance",ClampMin="-1",ClampMax="1",ToolTip="Positive values extend shadow colors into brighter tones.")) float GradeBalance=0;
     UFUNCTION(BlueprintCallable, Category="Stylized Color Grading")
     void ApplyGradePreset(int32 Index);
+    void HideFeatureCopies(class USceneCaptureComponent2D* Preview) const;
+
 private:
     bool GradeActive() const {return bColorGrading && GradeStrength>0 && (!bInnerOutline || DebugView==EVRLEdgeView::Final);}
     UPROPERTY() TObjectPtr<class UMaterialInterface> GradeSource;
@@ -95,6 +97,11 @@ private:
     UPROPERTY(Transient) TObjectPtr<class UTextureRenderTarget2D> GlowBuffer;
     UPROPERTY() TArray<TObjectPtr<class UMaterialInterface>> BloomSources;
     UPROPERTY(Transient) TArray<TObjectPtr<class UMaterialInstanceDynamic>> BloomPasses;
+    UPROPERTY(Transient) TMap<TWeakObjectPtr<class UMeshComponent>,TObjectPtr<class UMeshComponent>> FeatureCopies;
+    UPROPERTY(Transient) TObjectPtr<class UMaterialInterface> FeatureMaterial;
+    UPROPERTY(Transient) TObjectPtr<class UMaterialInstanceDynamic> HiddenFeature;
+    UMeshComponent* FeatureCopy(UMeshComponent* Source);
+    void UpdateFeatureCopies(bool Clear=false);
     bool RevealActive() const {return bHairTransparency && (!bInnerOutline || DebugView==EVRLEdgeView::Final);}
     UPROPERTY() TObjectPtr<class USceneCaptureComponent2D> FeatureCapture;
     UPROPERTY(Transient) TObjectPtr<class UTextureRenderTarget2D> FeatureBuffer;

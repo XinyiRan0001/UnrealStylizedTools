@@ -44,6 +44,21 @@ public:
     UPROPERTY() FVector LocalB=FVector::ZeroVector;
     UPROPERTY() FVector LocalUp=FVector::UpVector;
     void SetAnchors(FVector A,FVector B,FVector Up);
+    UPROPERTY(EditAnywhere,Category="Dynamic Facial SDF") bool DynamicFacialSDF=false;
+    UPROPERTY(EditAnywhere,Category="Dynamic Facial SDF") float LipMotionStrength=1.f;
+    UPROPERTY(EditAnywhere,Category="Dynamic Facial SDF") float LipVolume=1.f;
+    UPROPERTY(EditAnywhere,Category="Dynamic Facial SDF") float JawInfluence=1.f;
+    UPROPERTY(EditAnywhere,Category="Dynamic Facial SDF") float ExpressionSmoothing=.035f;
+    UPROPERTY(EditAnywhere,Category="Dynamic Facial SDF") float LipCenter=.21f;
+    UPROPERTY(EditAnywhere,Category="Dynamic Facial SDF") float LipSpan=.018f;
+    int DetectMouth();
+    FName PreviewMouthName()const;
+#if WITH_EDITOR
+    UFUNCTION(BlueprintCallable,Category="Dynamic Facial SDF")
+    void PreviewMouthWeight(FName Shape,float Weight,bool RemoveZero=true);
+#endif
+    int MouthCount()const{return MouthNames.Num();}
+    void CopyMouthSettings(const UVRLFaceFrame& Other);
     bool Refresh();
     // Shared by calibration, manual anchor suggestions and the compatibility checker.
     static FName FindAnchor(const TArray<FName>& Names,FName Role);
@@ -57,6 +72,13 @@ private:
     FTSTicker::FDelegateHandle EditorTick;
     FVector LastDirection=FVector::ZeroVector;
 #endif
+    TWeakObjectPtr<class USkeletalMesh> MouthAsset;
+    TMap<FName,uint8> MouthNames;
+    FVector4f MouthState=FVector4f(0,0,0,0);
+    double MouthTime=0;
+    TArray<float> MouthBackup;
+    void UpdateMouth(USkeletalMeshComponent* M);
+    void ReleaseMouth();
     TWeakObjectPtr<USkeletalMeshComponent> Bound;
     TArray<float> Original;
     UPROPERTY(Transient,DuplicateTransient) TObjectPtr<class USceneCaptureComponent2D> Capture;

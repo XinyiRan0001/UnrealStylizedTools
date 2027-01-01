@@ -253,6 +253,9 @@ class SVRLSplitImage final: public SLeafWidget {
         Capture->ShowFlags.SetPostProcessing(PostMode==0?Post:PostMode==1);
         FSplitLightScope PreviewLight(OverrideKey?Key.Get():nullptr,Yaw,Elevation);
         Capture->HiddenComponents.Reset();
+        // Capture-only eye proxies belong exclusively to the feature mask pass.
+        for(TActorIterator<AVRLInnerOutline> FX(World);FX;++FX)
+            FX->HideFeatureCopies(Capture);
         for(auto& P:Anim.Copies)Capture->HideComponent(P.Source.Get());
         Capture->RegisterComponentWithWorld(World);
         ON_SCOPE_EXIT { Capture->UnregisterComponent(); Capture->HiddenComponents.Reset(); Capture->TextureTarget=nullptr; };

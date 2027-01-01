@@ -137,10 +137,12 @@ struct FVRLModelScan
                     Base->GetPathName()!=TEXT("/VRLStylized/Core/M_VRLToon_Auto.M_VRLToon_Auto"))
             {
                 FVRLBaseInput Source;
-                if(M->GetBlendMode()!=BLEND_Opaque && M->GetBlendMode()!=BLEND_Masked)
-                    Note(Info,TEXT("Transparent material. Skipped by conversion."));
+                if(!FVRLBaseInput::SupportsBlend(M->GetBlendMode()))
+                    Note(Info,TEXT("Unsupported blend mode. Original material retained."));
                 else if(!Source.Read(M))Note(Warning,TEXT("No supported base color input. Expose a Base Texture or Base Color parameter."));
                 else if(!Source.Compatible())Note(Warning,TEXT("Conversion requires a non-virtual sRGB Texture2D."));
+                else if(M->GetBlendMode()==BLEND_Translucent)
+                    Note(Info,TEXT("Translucent. Toon uses base texture alpha multiplied by tint alpha. Check custom opacity inputs manually."));
                 else Note(Info,Source.Image?TEXT("Base texture detected. Ready for Toon conversion."):TEXT("Tint only. Check the base texture after conversion."));
             }
             else{

@@ -7,6 +7,8 @@
 #include "Components/PostProcessComponent.h"
 #include "Components/SceneCaptureComponent2D.h"
 #include "Components/MeshComponent.h"
+#include "Components/InstancedStaticMeshComponent.h"
+#include "Components/SkeletalMeshComponent.h"
 #include "Materials/Material.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Engine/TextureRenderTarget2D.h"
@@ -101,7 +103,7 @@ void AVRLInnerOutline::PostRegisterAllComponents()
             if(Buffer) Capture->CaptureSceneDeferred();
             if(GradeBuffer) GradeCapture->CaptureSceneDeferred();
             if(GlowBuffer) GlowCapture->CaptureSceneDeferred();
-            if(RevealPass) FeatureCapture->CaptureSceneDeferred();
+            if(RevealPass){UpdateFeatureCopies();FeatureCapture->CaptureSceneDeferred();}
             return true;
         }));
     }
@@ -110,6 +112,7 @@ void AVRLInnerOutline::PostRegisterAllComponents()
 
 void AVRLInnerOutline::UnregisterAllComponents(bool bForReregister)
 {
+    UpdateFeatureCopies(true);
     FTSTicker::GetCoreTicker().RemoveTicker(EditorTick);
     EditorTick.Reset();
     Super::UnregisterAllComponents(bForReregister);
@@ -139,6 +142,7 @@ void AVRLInnerOutline::Refresh()
     if(bDebugPaused) return;
 #endif
     if(!RevealActive()){
+        UpdateFeatureCopies(true);
         FeatureCapture->TextureTarget=nullptr;
         FeatureCapture->ClearShowOnlyComponents();
         FeatureBuffer=nullptr;
@@ -309,6 +313,7 @@ void AVRLInnerOutline::Tick(float Delta)
 #endif
     if(EditorTick.IsValid() || (!bInnerOutline && !RimActive() && !RevealActive() && !ContactActive() && !BloomActive() && !GradeActive()) || !GetWorld())return;
     if(ContactPass || (RimPass && RimDirection==EVRLRimDirection::MainLight)) UpdateScreenLight();
+    if(RevealPass)UpdateFeatureCopies();
     const double Now=FPlatformTime::Seconds();
     if(Now<NextScan)return;
     ScanMeshes();
@@ -347,16 +352,104 @@ void AVRLInnerOutline::ResetMeshLists()
     GradeCapture->ClearShowOnlyComponents();
 }
 
+// Keep main-view translucency untouched. Only the private depth capture sees these masks.
+void AVRLInnerOutline::HideFeatureCopies(USceneCaptureComponent2D* Preview) const
+{
+    if(!Preview)return;
+    for(const auto& Pair:FeatureCopies)
+        if(IsValid(Pair.Value.Get())) Preview->HideComponent(Pair.Value.Get());
+}
+
+void AVRLInnerOutline::UpdateFeatureCopies(bool Clear){
+    for(auto It=FeatureCopies.CreateIterator();It;++It){
+        auto* S=It.Key().Get();
+        auto* C=It.Value().Get();
+        if(Clear || !IsValid(S) || !S->IsRegistered() || !IsValid(C)){
+            if(IsValid(C))C->DestroyComponent();
+            It.RemoveCurrent();
+            continue;
+        }
+        C->SetWorldTransform(S->GetComponentTransform());
+        C->SetVisibility(S->IsVisible() && !(GetWorld()->IsGameWorld() && (S->bHiddenInGame || (S->GetOwner() && S->GetOwner()->IsHidden()))));
+    }
+}
+
+UMeshComponent* AVRLInnerOutline::FeatureCopy(UMeshComponent* Source){
+    if(!FeatureMaterial)FeatureMaterial=LoadObject<UMaterialInterface>(nullptr,TEXT("/VRLStylized/Core/M_VRLFeatureCapture"));
+    if(!FeatureMaterial)return nullptr;
+    auto& Ptr=FeatureCopies.FindOrAdd(Source);
+    UMeshComponent* Copy=Ptr.Get();
+    auto* Skin=Cast<USkeletalMeshComponent>(Source);
+    auto* Static=Cast<UStaticMeshComponent>(Source);
+    if(!Skin && (!Static || Cast<UInstancedStaticMeshComponent>(Source)))return nullptr;
+    if(!Copy){
+        if(Skin){
+            auto* Sk=NewObject<USkeletalMeshComponent>(GetTransientPackage(),NAME_None,RF_Transient);
+            Sk->bDisableClothSimulation=true;
+            Copy=Sk;
+        }else Copy=NewObject<UStaticMeshComponent>(GetTransientPackage(),NAME_None,RF_Transient);
+        Ptr=Copy;
+        Copy->SetGenerateOverlapEvents(false);
+        Copy->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+        Copy->SetCanEverAffectNavigation(false);
+        Copy->SetCastShadow(false);
+        Copy->SetVisibleInSceneCaptureOnly(true);
+    }
+    if(Skin){
+        auto* Sk=CastChecked<USkeletalMeshComponent>(Copy);
+        if(Sk->GetSkeletalMeshAsset()!=Skin->GetSkeletalMeshAsset())Sk->SetSkeletalMesh(Skin->GetSkeletalMeshAsset());
+        auto* Leader=Skin->LeaderPoseComponent.IsValid()?Skin->LeaderPoseComponent.Get():Skin;
+        if(Sk->LeaderPoseComponent.Get()!=Leader)Sk->SetLeaderPoseComponent(Leader);
+    }else CastChecked<UStaticMeshComponent>(Copy)->SetStaticMesh(Static->GetStaticMesh());
+    if(!HiddenFeature)HiddenFeature=UMaterialInstanceDynamic::Create(FeatureMaterial,this);
+    for(int32 I=0;I<Copy->GetNumMaterials();++I){
+        auto* Mat=Source->GetMaterial(I);
+        auto Scalar=[Mat](FName K,float F=0.f){
+            float V;
+            return Mat && Mat->GetScalarParameterValue(FMaterialParameterInfo(K),V)?V:F;
+        };
+        const float LayerRole=Scalar(TEXT("BrowRole"));
+        UTexture *Albedo=nullptr,*Mask=nullptr;
+        const float Mode=Scalar(TEXT("BrowSource"));
+        if(LayerRole<1.5f || !Mat->GetTextureParameterValue(FMaterialParameterInfo(TEXT("Albedo")),Albedo) || !Albedo ||
+           (Mode>.5f && Mode<1.5f && (Scalar(TEXT("FeatureMaskSet"))<.5f ||
+             !Mat->GetTextureParameterValue(FMaterialParameterInfo(TEXT("FeatureMask")),Mask) || !Mask))){
+            Copy->SetMaterial(I,HiddenFeature);
+            continue;
+        }
+        auto* D=Cast<UMaterialInstanceDynamic>(Copy->GetMaterial(I));
+        if(!D || D==HiddenFeature || D->GetMaterial()!=FeatureMaterial->GetMaterial()){
+            D=UMaterialInstanceDynamic::Create(FeatureMaterial,Copy);
+            Copy->SetMaterial(I,D);
+        }
+        D->SetTextureParameterValue(TEXT("Albedo"),Albedo);
+        if(Mask)D->SetTextureParameterValue(TEXT("FeatureMask"),Mask);
+        FLinearColor Tint=FLinearColor::White,Base=FLinearColor::White;
+        Mat->GetVectorParameterValue(FMaterialParameterInfo(TEXT("BrowTint")),Tint);
+        Mat->GetVectorParameterValue(FMaterialParameterInfo(TEXT("BaseTint")),Base);
+        Tint.A=1;
+        D->SetVectorParameterValue(TEXT("ColorGain"),Tint*Base);
+        D->SetVectorParameterValue(TEXT("Settings"),FLinearColor(LayerRole<2.5f?1.f:Scalar(TEXT("BrowOpacity")),Scalar(TEXT("BrowDistance"),.12f),Scalar(TEXT("BrowFade"),.5f),Mode+((LayerRole==4 || LayerRole==5)?4.f:0.f)));
+        if(Mode<.5f){
+            D->SetVectorParameterValue(TEXT("BoundsA"),FLinearColor(Scalar(TEXT("Brow00")),Scalar(TEXT("Brow01")),Scalar(TEXT("Brow02")),Scalar(TEXT("Brow03"))));
+            D->SetVectorParameterValue(TEXT("BoundsB"),FLinearColor(Scalar(TEXT("Brow10")),Scalar(TEXT("Brow11")),Scalar(TEXT("Brow12")),Scalar(TEXT("Brow13"))));
+        }
+    }
+    if(!Copy->IsRegistered())Copy->RegisterComponentWithWorld(GetWorld());
+    return Copy;
+}
+
 void AVRLInnerOutline::ScanMeshes()
 {
     NextScan=FPlatformTime::Seconds()+1;
     ResetMeshLists();
     if(!Buffer && !GlowBuffer && !GradeBuffer) return;
+    TSet<UMeshComponent*> Active;
     for(TActorIterator<AActor> It(GetWorld());It;++It){
         TInlineComponentArray<UMeshComponent*> Meshes(*It);
         for(auto* Mesh:Meshes){
             if(!Mesh->IsRegistered())continue;
-            bool Toon=false,Feature=false,Emits=false;
+            bool Toon=false,Feature=false,Emits=false,NeedsCopy=false;
             for(int32 Slot=0;Slot<Mesh->GetNumMaterials();++Slot){
                 auto* MI=Mesh->GetMaterial(Slot);
                 auto* M=MI?MI->GetMaterial():nullptr;
@@ -365,7 +458,10 @@ void AVRLInnerOutline::ScanMeshes()
                     float Glow=0;
                     if(GlowBuffer && MI->GetScalarParameterValue(FMaterialParameterInfo(TEXT("GlowEnabled")),Glow) && Glow>.5f) Emits=true;
                     float FeatureRole=0;
-                    if(RevealPass && MI->GetScalarParameterValue(FMaterialParameterInfo(TEXT("BrowRole")),FeatureRole) && FeatureRole>1.5f) Feature=true;
+                    if(RevealPass && MI->GetScalarParameterValue(FMaterialParameterInfo(TEXT("BrowRole")),FeatureRole) && FeatureRole>1.5f){
+                        Feature=true;
+                        NeedsCopy|=FeatureRole>2.5f || MI->GetBlendMode()==BLEND_Translucent;
+                    }
                 }
             }
             if(GradeBuffer && Toon){
@@ -380,9 +476,20 @@ void AVRLInnerOutline::ScanMeshes()
             }
             if(Emits) GlowCapture->ShowOnlyComponent(Mesh);
             if(Buffer && Toon) Capture->ShowOnlyComponent(Mesh);
-            if(Feature) FeatureCapture->ShowOnlyComponent(Mesh);
+            if(Feature){
+                auto* Proxy=NeedsCopy?FeatureCopy(Mesh):nullptr;
+                if(Proxy)Active.Add(Mesh);
+                FeatureCapture->ShowOnlyComponent(Proxy?Proxy:Mesh);
+            }
         }
     }
+    for(auto It=FeatureCopies.CreateIterator();It;++It){
+        if(!Active.Contains(It.Key().Get())){
+            if(IsValid(It.Value().Get()))It.Value()->DestroyComponent();
+            It.RemoveCurrent();
+        }
+    }
+    UpdateFeatureCopies();
 }
 
 void AVRLInnerOutline::ApplyGradePreset(int32 Index)

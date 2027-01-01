@@ -1,6 +1,9 @@
 // Read only the base-colour channel. Do not substitute normal, ORM or emissive maps.
 struct FVRLBaseInput
 {
+    static bool SupportsBlend(EBlendMode Mode){
+        return Mode==BLEND_Opaque || Mode==BLEND_Masked || Mode==BLEND_Translucent;
+    }
     UTexture* Image=nullptr;
     FLinearColor Tint=FLinearColor::White;
     bool HasTint=false;

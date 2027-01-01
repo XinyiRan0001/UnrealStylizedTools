@@ -34,8 +34,8 @@ FName UVRLFaceFrame::FindAnchor(const TArray<FName>& Names,FName Role)
     static const TMap<FName,TArray<FString>> Roles={
         {TEXT("Head"),{TEXT("head"),TEXT("head01"),TEXT("headbone"),TEXT("bipchead"),TEXT("\u982d"),TEXT("\u5934")}},
         {TEXT("Neck"),{TEXT("neck"),TEXT("neck01"),TEXT("neck1"),TEXT("bipcneck"),TEXT("\u9996"),TEXT("\u8116\u5b50")}},
-        {TEXT("LeftEye"),{TEXT("eyel"),TEXT("lefteye"),TEXT("eyeleft"),TEXT("leye"),TEXT("eyeballl"),TEXT("leyeball"),TEXT("lefteyeball"),TEXT("bipleye"),TEXT("\u5de6\u76ee"),TEXT("\u5de6\u773c")}},
-        {TEXT("RightEye"),{TEXT("eyer"),TEXT("righteye"),TEXT("eyeright"),TEXT("reye"),TEXT("eyeballr"),TEXT("reyeball"),TEXT("righteyeball"),TEXT("bipreye"),TEXT("\u53f3\u76ee"),TEXT("\u53f3\u773c")}}
+        {TEXT("LeftEye"),{TEXT("eyel"),TEXT("lefteye"),TEXT("eyeleft"),TEXT("leye"),TEXT("eyeballl"),TEXT("leyeball"),TEXT("lefteyeball"),TEXT("bipleye"),TEXT("adjlfaceeye"),TEXT("\u5de6\u76ee"),TEXT("\u5de6\u773c")}},
+        {TEXT("RightEye"),{TEXT("eyer"),TEXT("righteye"),TEXT("eyeright"),TEXT("reye"),TEXT("eyeballr"),TEXT("reyeball"),TEXT("righteyeball"),TEXT("bipreye"),TEXT("adjrfaceeye"),TEXT("\u53f3\u76ee"),TEXT("\u53f3\u773c")}}
     };
     const auto* Keys=Roles.Find(Role);
     if(!Keys)return NAME_None;
@@ -272,6 +272,105 @@ bool UVRLFaceFrame::UpdateHair(const FVector& Origin,const FVector& Right,const 
     return true;
 }
 
+namespace {
+enum EMouthShape : uint8 { UnknownMouth, OpenA, WideI, RoundU, OpenE, RoundO, JawOpen, Smile, Seal };
+EMouthShape MouthShape(FString N){
+    N=N.ToLower().Replace(TEXT("_"),TEXT("")).Replace(TEXT("."),TEXT("")).Replace(TEXT("-"),TEXT(""));
+    if(N.EndsWith(TEXT("jawopen")) || N.EndsWith(TEXT("mouthopen")))return JawOpen;
+    if(N.Contains(TEXT("mouthsmile")) || N.EndsWith(TEXT("mthjoy")) || N.EndsWith(TEXT("mthfun")) || N==TEXT("smile"))return Smile;
+    if(N.EndsWith(TEXT("mouthclose")) || N.EndsWith(TEXT("mthclose")))return Seal;
+    if(N.Contains(TEXT("mouthpucker")) || N.EndsWith(TEXT("visemeu")))return RoundU;
+    if(N.Contains(TEXT("mouthfunnel")) || N.EndsWith(TEXT("visemeo")))return RoundO;
+    if(N.EndsWith(TEXT("visemeaa")))return OpenA;
+    if(N.EndsWith(TEXT("visemeee")) || N.Contains(TEXT("mouthstretch")))return WideI;
+    for(auto Prefix:{TEXT("fclmth"),TEXT("mouth"),TEXT("viseme"),TEXT("vrcv")}){
+        const int Pos=N.Find(Prefix,ESearchCase::CaseSensitive,ESearchDir::FromEnd);
+        if(Pos!=INDEX_NONE){N=N.Mid(Pos+FCString::Strlen(Prefix));break;}
+    }
+    if(N==TEXT("a") || N==TEXT("aa"))return OpenA;
+    if(N==TEXT("i") || N==TEXT("ih"))return WideI;
+    if(N==TEXT("u") || N==TEXT("ou"))return RoundU;
+    if(N==TEXT("e") || N==TEXT("ee"))return OpenE;
+    if(N==TEXT("o") || N==TEXT("oh"))return RoundO;
+    return UnknownMouth;
+}
+}
+int UVRLFaceFrame::DetectMouth(){
+    MouthNames.Reset();
+    MouthAsset=Target?Target->GetSkeletalMeshAsset():nullptr;
+    if(MouthAsset.IsValid())for(UMorphTarget* Morph:MouthAsset->GetMorphTargets()){
+        if(!Morph)continue;
+        auto Kind=MouthShape(Morph->GetName());
+        if(Kind!=UnknownMouth)MouthNames.Add(Morph->GetFName(),Kind);
+    }
+    MouthState=FVector4f(0,0,0,0);MouthTime=0;
+    return MouthNames.Num();
+}
+FName UVRLFaceFrame::PreviewMouthName()const{
+    for(uint8 Type:{OpenA,JawOpen,RoundO,OpenE,WideI,RoundU,Smile})
+        for(auto& Pair:MouthNames)if(Pair.Value==Type)return Pair.Key;
+    return NAME_None;
+}
+#if WITH_EDITOR
+void UVRLFaceFrame::PreviewMouthWeight(FName Shape,float Weight,bool RemoveZero){
+    auto* Part=Target.Get();
+    if(!Part || !Part->GetWorld() || Part->GetWorld()->WorldType!=EWorldType::Editor || !Part->GetSkeletalMeshAsset())return;
+    int32 Index=INDEX_NONE;
+    auto* Morph=Part->GetSkeletalMeshAsset()->FindMorphTargetAndIndex(Shape,Index);
+    if(!Morph || Index==INDEX_NONE)return;
+    Part->SetMorphTarget(Shape,Weight,RemoveZero);
+    if(Part->LeaderPoseComponent.IsValid())Part->UpdateFollowerComponent();
+    else Part->RefreshBoneTransforms();
+    // Idle editor components can skip animation evaluation entirely.
+    if(Part->MorphTargetWeights.IsValidIndex(Index)){
+        if(FMath::IsNearlyZero(Weight))Part->ActiveMorphTargets.Remove(Morph);
+        else Part->ActiveMorphTargets.Add(Morph,Index);
+        Part->MorphTargetWeights[Index]=Weight;
+    }
+    Part->MarkRenderDynamicDataDirty();
+    Refresh();
+    if(Weight==1.f)UE_LOG(LogTemp,Display,TEXT("VRL preview %s: %d deltas, %d active, disabled=%d, leader=%d"),*Shape.ToString(),Morph->GetMorphTargetDeltas(0).Num(),Part->ActiveMorphTargets.Num(),int(Part->bDisableMorphTarget),int(Part->LeaderPoseComponent.IsValid()));
+}
+#endif
+void UVRLFaceFrame::CopyMouthSettings(const UVRLFaceFrame& Other){
+    DynamicFacialSDF=Other.DynamicFacialSDF;
+    LipMotionStrength=Other.LipMotionStrength;LipVolume=Other.LipVolume;JawInfluence=Other.JawInfluence;
+    ExpressionSmoothing=Other.ExpressionSmoothing;LipCenter=Other.LipCenter;LipSpan=Other.LipSpan;
+}
+void UVRLFaceFrame::ReleaseMouth(){
+    if(Bound.IsValid() && MouthBackup.Num())Bound->SetCustomPrimitiveDataFloatArray(24,MouthBackup);
+    MouthBackup.Reset();MouthTime=0;MouthState=FVector4f(0,0,0,0);
+}
+void UVRLFaceFrame::UpdateMouth(USkeletalMeshComponent* M){
+    if(!DynamicFacialSDF){if(MouthBackup.Num())ReleaseMouth();return;}
+    if(MouthAsset.Get()!=M->GetSkeletalMeshAsset())DetectMouth();
+    if(!MouthNames.Num()){ReleaseMouth();return;}
+    const auto& Data=M->GetCustomPrimitiveData().Data;
+    if(!MouthBackup.Num())for(int I=24;I<30;++I)MouthBackup.Add(Data.IsValidIndex(I)?Data[I]:0.f);
+    float W[Seal+1]={};
+    for(const auto& Pair:M->ActiveMorphTargets){
+        if(!Pair.Key || !M->MorphTargetWeights.IsValidIndex(Pair.Value))continue;
+        if(auto* Id=MouthNames.Find(Pair.Key->GetFName()))W[*Id]=FMath::Max(W[*Id],FMath::Clamp(M->MorphTargetWeights[Pair.Value],0.f,1.f));
+    }
+    for(const auto& Pair:M->GetMorphTargetCurves())
+        if(auto* Id=MouthNames.Find(Pair.Key))W[*Id]=FMath::Max(W[*Id],FMath::Clamp(Pair.Value,0.f,1.f));
+    const float Open=FMath::Max(W[JawOpen],FMath::Min(1.f,W[OpenA]+.18f*W[WideI]+.32f*W[RoundU]+.52f*W[OpenE]+.73f*W[RoundO]))*(1-W[Seal]);
+    const float Round=FMath::Min(1.f,W[RoundU]+W[RoundO]);
+    const float Spread=FMath::Min(1.f,W[Smile]+W[WideI]+.5f*W[OpenE]);
+    FVector4f Desired(Open,Round,Spread,W[Smile]);
+    const double Now=FPlatformTime::Seconds();
+    float Alpha=MouthTime==0 || ExpressionSmoothing<=0?1.f:1.f-FMath::Exp(-float(Now-MouthTime)/ExpressionSmoothing);
+    MouthTime=Now;
+    MouthState+=(Desired-MouthState)*Alpha;
+    for(int I=0;I<4;++I)if(FMath::Abs(MouthState[I]-Desired[I])<.0001f)MouthState[I]=Desired[I];
+    const float Scale=FMath::Clamp(LipMotionStrength,0.f,2.f)*FMath::Clamp(LipSpan,.005f,.08f);
+    TArray<float> V={4.f+FMath::Clamp(LipCenter,0.f,1.f),FMath::Clamp(LipSpan,.005f,.08f),
+        Scale*(.44f*MouthState.X+.32f*MouthState.W),
+        Scale*(1.55f*MouthState.X*FMath::Clamp(JawInfluence,0.f,2.f)-.18f*MouthState.W),
+        Scale*(.42f*MouthState.Y-.20f*MouthState.Z)*FMath::Clamp(LipVolume,0.f,2.f),
+        Scale*(.34f*MouthState.Z-.18f*MouthState.Y)};
+    M->SetCustomPrimitiveDataFloatArray(24,V);
+}
 void UVRLFaceFrame::ClearFrame()
 {
     for(auto& Item:SavedNormals)
@@ -279,6 +378,7 @@ void UVRLFaceFrame::ClearFrame()
     SavedNormals.Reset();
     StopHair();
     if(Bound.IsValid() && Original.Num()) Bound->SetCustomPrimitiveDataFloatArray(12,Original);
+    ReleaseMouth();
     Bound.Reset();
     Original.Reset();
 }
@@ -318,6 +418,7 @@ bool UVRLFaceFrame::Refresh()
 #endif
     Values[3]=L.X; Values[7]=L.Y; Values[11]=L.Z;
     M->SetCustomPrimitiveDataFloatArray(12,Values);
+    UpdateMouth(M);
     // The same eye frame drives every bound piece, regardless of its pivot.
     for(auto It=SavedNormals.CreateIterator();It;++It){
         auto* Part=It.Key().Get();
@@ -352,7 +453,7 @@ void UVRLFaceFrame::OnRegister()
         EditorTick=FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateWeakLambda(this,[this](float){
             const auto* Light=FollowLight.Get();
             const FVector Dir=Light ? -Light->GetActorForwardVector() : FVector::ZeroVector;
-            if(bUseAnchors || DynamicHair || Capture || NormalReceivers.Num() || SavedNormals.Num() || !Dir.Equals(LastDirection,1.e-6)) Refresh();
+            if(DynamicFacialSDF || MouthBackup.Num() || bUseAnchors || DynamicHair || Capture || NormalReceivers.Num() || SavedNormals.Num() || !Dir.Equals(LastDirection,1.e-6)) Refresh();
             return true;
         }));
 #endif

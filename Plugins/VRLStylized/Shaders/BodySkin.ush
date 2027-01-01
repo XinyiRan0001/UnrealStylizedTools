@@ -37,11 +37,31 @@ float faceMix=faceRegion*saturate(FaceWeight);
 float lr=dot(L,rightDir);
 float vLight=dot(L,upDir)*VerticalInfluence;
 float fLight=dot(L,frontDir);
-float2 axes=float2(abs(lr),vLight);
+// At grazing angles let the authored contour set the split. Keep the full
+// elevation response for overhead light and the original front/back extremes.
+float sideWeight=smoothstep(.78,.975,abs(lr)/max(.001,length(L)));
+float sideTravel=lerp(1.,.085,sideWeight);
+float2 axes=float2(abs(lr),vLight*lerp(1.,.28,sideWeight));
 float2 faceUV=saturate(.5+projectedUV*float2(lr<0?-1:1,-1));
+// Dynamic facial SDF begin
+// Per-component data is zero by default. Invert the moving lip interval in
+// projected space, leaving the upper face and the underlying texture alone.
+if(MouthAnchor>=4 && MouthAnchor<=5 && MouthSpan>.001 &&
+   abs(MouthUpper)+abs(MouthLower)+abs(MouthVolume)+abs(MouthSpread)>0){
+    float h=1-faceUV.y-(MouthAnchor-4);
+    float w=max(.005,MouthSpan);
+    float lateral=1-smoothstep(.055,.17+MouthSpread,abs(faceUV.x-.5));
+    float falloff=1-smoothstep(1.4*w,5*w+abs(MouthLower),abs(h));
+    float t=smoothstep(-.45*w-MouthLower,.45*w+MouthUpper,h);
+    float delta=lerp(-MouthLower,MouthUpper,t);
+    float lobe=exp2(-1.5*pow(abs((h-delta)/w),2));
+    faceUV.y=saturate(faceUV.y+delta*lateral*falloff);
+    faceUV.x=saturate(faceUV.x+MouthVolume*lateral*lobe);
+}
+// Dynamic facial SDF end
 float mapValue=Texture2DSampleLevel(ProjectedSDF,ProjectedSDFSampler,faceUV,0).r;
 float signedFace=dot(axes,float2(mapValue,1-faceUV.y)-.5)/max(length(axes),.00001)
-    +.8*fLight/max(.001,length(float3(axes,fLight)))+FaceOffset;
+    +.8*sideTravel*fLight/max(.001,length(float3(lr,vLight,fLight)))+FaceOffset;
 float faceSpan=length(float2(ddx(signedFace),ddy(signedFace)));
 if(LineWidth>0){
     float2 h=float2(.012,0);
@@ -51,7 +71,7 @@ if(LineWidth>0){
     grad=(grad*(axes.x/(2*h.x))-float2(0,axes.y))/max(length(axes),.00001);
     faceSpan=length(float2(dot(grad,ddx(faceUV)),dot(grad,ddy(faceUV))));
 }
-float faceFeather=max(FaceSoftness,.001);
+float faceFeather=max(max(FaceSoftness,.001),.65*faceSpan);
 float sdfBand=smoothstep(-faceFeather,faceFeather,signedFace);
 sdfBand=lerp(1,sdfBand,smoothstep(.01,.1,length(float3(axes,fLight))));
 // Bake plane in eye spans, independent of artistic SDF shifts.

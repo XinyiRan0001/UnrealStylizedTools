@@ -220,7 +220,38 @@ if(castBand<1) dist=min(dist,castBand-.5);""")
         before(marker,expr)
     node.set_editor_property('code',code)
 
+def extend_mouth(mat,node):
+    if mat.get_name()!='M_VRLBodySkin':
+        return
+    pins=list(node.get_editor_property('inputs'))
+    names={str(pin.get_editor_property('input_name')) for pin in pins}
+    new={}
+    for index,key in enumerate(('MouthAnchor','MouthSpan','MouthUpper','MouthLower','MouthVolume','MouthSpread'),24):
+        if key in names: continue
+        n=M.create_material_expression(mat,ue.MaterialExpressionScalarParameter,-2800,22800+index*180)
+        n.set_editor_property('parameter_name',key)
+        n.set_editor_property('default_value',0.)
+        n.set_editor_property('use_custom_primitive_data',True)
+        n.set_editor_property('primitive_data_index',index)
+        pin=ue.CustomInput()
+        pin.set_editor_property('input_name',key)
+        pins.append(pin)
+        new[key]=n
+    if new:
+        node.set_editor_property('inputs',pins)
+        for key,n in new.items():
+            assert M.connect_material_expressions(n,'',node,key),key
+    source=(Path(__file__).resolve().parents[2]/'Shaders/BodySkin.ush').read_text(encoding='utf-8-sig')
+    code=node.get_editor_property('code')
+    begin='// Dynamic facial SDF begin'
+    end='float mapValue=Texture2DSampleLevel(ProjectedSDF'
+    if end in code:
+        code=code[:code.index(begin if begin in code else end)]+source[source.index(begin):source.index(end)]+code[code.index(end):]
+        node.set_editor_property('code',code)
+
+
 def extend_surface(mat,node):
+    extend_mouth(mat,node)
     values=dict(HairEnabled=0.,HairDirection=(0.,0.,1.),HairColor=(1.,.83,.72),
         HairStrength=.55,HairWidth=.11,HairSoftness=.035,HairPosition=.08,HairBreakup=.018,
         HairSecondary=.18,HairSecondaryOffset=-.28,HairSecondaryColor=(.74,.7,1.),
@@ -727,6 +758,7 @@ def build(convert=False, body=False):
     mat = create(master, ue.Material, ue.MaterialFactoryNew())
     mat.set_editor_property("shading_model", ue.MaterialShadingModel.MSM_UNLIT)
     mat.set_editor_property("used_with_skeletal_mesh",True)
+    mat.set_editor_property("used_with_morph_targets",True)
     inputs = {}
 
     def add(name, cls):
