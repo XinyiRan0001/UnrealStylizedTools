@@ -2,7 +2,20 @@
 #include "CoreMinimal.h"
 #include "GameFramework/Actor.h"
 #include "Containers/Ticker.h"
+#include "Subsystems/WorldSubsystem.h"
 #include "VRLInnerOutline.generated.h"
+
+UENUM(BlueprintType)
+enum class EVRLQuality : uint8 { Low, Medium, High, Cinematic };
+
+UCLASS()
+class VRLSTYLIZEDRUNTIME_API UVRLQualityState : public UWorldSubsystem
+{
+    GENERATED_BODY()
+public:
+    TWeakObjectPtr<AActor> Owner;
+    EVRLQuality Tier=EVRLQuality::High;
+};
 
 UENUM()
 enum class EVRLEdgeView : uint8 { Final, DepthEdges, NormalEdges, CombinedEdges };
@@ -16,6 +29,11 @@ class VRLSTYLIZEDRUNTIME_API AVRLInnerOutline : public AActor
     GENERATED_BODY()
 public:
     AVRLInnerOutline();
+    UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="VRL|Performance")
+    EVRLQuality Quality=EVRLQuality::High;
+    UFUNCTION(BlueprintCallable, Category="VRL|Performance")
+    void SetVRLQuality(EVRLQuality NewQuality);
+    bool HasBloomPasses() const {return BloomPasses.Num()==4;}
     virtual void PostRegisterAllComponents() override;
     virtual void UnregisterAllComponents(bool bForReregister=false) override;
     virtual void Tick(float Delta) override;
@@ -51,7 +69,7 @@ public:
     UPROPERTY(EditAnywhere, Category="Contact Shadow",meta=(DisplayName="Protect Face & Sockets")) bool bProtectFace=true;
     UPROPERTY() TObjectPtr<class UMaterialInterface> ContactSource;
     UPROPERTY(Transient) TObjectPtr<class UMaterialInstanceDynamic> ContactPass;
-    bool ContactActive() const {return bContactShadow && ContactStrength>0 && (!bInnerOutline || DebugView==EVRLEdgeView::Final);}
+    bool ContactActive() const {return Quality>=EVRLQuality::High && bContactShadow && ContactStrength>0 && (!bInnerOutline || DebugView==EVRLEdgeView::Final);}
     UPROPERTY(EditAnywhere, Category="Screen Space Rim Light") bool bScreenRim=false;
     UPROPERTY(EditAnywhere, Category="Screen Space Rim Light",meta=(DisplayName="Direction")) EVRLRimDirection RimDirection=EVRLRimDirection::MainLight;
     UPROPERTY(EditAnywhere, Category="Screen Space Rim Light",meta=(ClampMin="-180",ClampMax="180",DisplayName="Angle (degrees)",EditCondition="RimDirection == EVRLRimDirection::Manual",EditConditionHides,ToolTip="0 lights the right edge. 90 lights the top.")) float RimAngle=45;
@@ -92,7 +110,7 @@ private:
     UPROPERTY(Transient) TObjectPtr<class UMaterialInstanceDynamic> GradePass;
     UPROPERTY() TObjectPtr<class USceneCaptureComponent2D> GradeCapture;
     UPROPERTY(Transient) TObjectPtr<class UTextureRenderTarget2D> GradeBuffer;
-    bool BloomActive() const {return bStylizedBloom && BloomIntensity>0 && (!bInnerOutline || DebugView==EVRLEdgeView::Final);}
+    bool BloomActive() const {return Quality!=EVRLQuality::Low && bStylizedBloom && BloomIntensity>0 && (!bInnerOutline || DebugView==EVRLEdgeView::Final);}
     UPROPERTY() TObjectPtr<class USceneCaptureComponent2D> GlowCapture;
     UPROPERTY(Transient) TObjectPtr<class UTextureRenderTarget2D> GlowBuffer;
     UPROPERTY() TArray<TObjectPtr<class UMaterialInterface>> BloomSources;

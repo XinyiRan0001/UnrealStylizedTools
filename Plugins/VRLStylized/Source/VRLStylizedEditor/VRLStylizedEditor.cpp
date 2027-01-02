@@ -131,7 +131,7 @@ class SPanelTools final : public SCompoundWidget
                 }
                 if(Inner.IsValid()){
                     Inner->Modify();
-                    (Inner.Get()->*Setting)=V==ECheckBoxState::Checked;
+                    if(Setting)(Inner.Get()->*Setting)=V==ECheckBoxState::Checked;
                     Inner->Refresh();
                     GEditor->RedrawLevelEditingViewports();
                 }
@@ -1731,6 +1731,7 @@ public:
                 {TEXT("7:Bangs Shadow"),3},
                 {TEXT("7:Dynamic Hair Shadow"),4},
                 {TEXT("8:Animation-driven outlines"),5},
+                {TEXT("4:Performance Scalability Settings"),0},
                 {TEXT("4:Rendering Debug View"),0},
                 {TEXT("4:Hair Transparency Pass"),1},
                 {TEXT("4:Contact Shadow"),2},
@@ -2873,6 +2874,39 @@ public:
             return P.Property.GetOwnerClass()==AVRLInnerOutline::StaticClass() && P.Property.GetMetaData(TEXT("Category"))==TEXT("Stylized Color Grading") && P.Property.GetFName()!=TEXT("bColorGrading");
         }));
         BindEdges();
+        Section(4,TEXT("Performance Scalability Settings"),TEXT("quality low medium high cinematic resolution GPU performance"));
+        auto QualityRow=SNew(SHorizontalBox);
+        Box->AddSlot().AutoHeight()[QualityRow];
+        const TCHAR* QualityLabels[]={TEXT("Low"),TEXT("Medium"),TEXT("High"),TEXT("Cinematic")};
+        for(int I=0;I<4;++I){
+            QualityRow->AddSlot().FillWidth(1).Padding(1)[SNew(SButton)
+                .HAlign(HAlign_Center).Text(T(QualityLabels[I]))
+                .ButtonColorAndOpacity_Lambda([this,I]()->FSlateColor{
+                    return FSlateColor((Inner.IsValid()?Inner->Quality:EVRLQuality::High)==EVRLQuality(I)?
+                        FLinearColor(.14f,.45f,.8f):FLinearColor::White);
+                })
+                .OnClicked_Lambda([this,I](){
+                    if(!GEditor || GEditor->PlayWorld)return FReply::Handled();
+                    FScopedTransaction Tx(T(TEXT("Set VRL rendering quality")));
+                    BindEdges();
+                    if(!Inner.IsValid())ToggleScreenEffect(nullptr,ECheckBoxState::Checked);
+                    if(Inner.IsValid()){
+                        Inner->Modify();
+                        Inner->SetVRLQuality(EVRLQuality(I));
+                        GEditor->RedrawLevelEditingViewports();
+                    }
+                    return FReply::Handled();
+                })];
+        }
+        Box->AddSlot().AutoHeight()[SNew(STextBlock).AutoWrapText(true).Text_Lambda([this](){
+            switch(Inner.IsValid()?Inner->Quality:EVRLQuality::High){
+            case EVRLQuality::Low:return T(TEXT("128 px in game. Contact Shadow and Stylized Bloom paused."));
+            case EVRLQuality::Medium:return T(TEXT("256 px in game. Contact Shadow paused."));
+            case EVRLQuality::Cinematic:return T(TEXT("1024 px in game. Dynamic hair shadows refresh every frame."));
+            default:return T(TEXT("512 px in game. All configured screen effects available."));
+            }
+        })];
+        Help(TEXT("Save the level to keep this quality. Test hair resolution in Play. Paused effects keep their settings."));
         auto EffectToggle=[this,&Box](bool Rim){
         Box->AddSlot().AutoHeight()[SNew(SCheckBox)
             .IsChecked_Lambda([this,Rim](){return Inner.IsValid() && (Rim?Inner->bScreenRim:Inner->bInnerOutline) ? ECheckBoxState::Checked : ECheckBoxState::Unchecked;})

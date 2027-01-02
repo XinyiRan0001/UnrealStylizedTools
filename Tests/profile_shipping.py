@@ -13,8 +13,8 @@ def load(root):
     with (root / "frames.csv").open() as f:
         for key, wall, gpu in csv.reader(f):
             frames.setdefault(key, []).append((float(wall), float(gpu)))
-    if len(frames) != 38 or any(len(x)!=160 for x in frames.values()):
-        raise ValueError("Expected 38 cases of 160 frames")
+    if len(frames) not in (38,40) or any(len(x)!=160 for x in frames.values()):
+        raise ValueError("Expected 38 or 40 cases of 160 frames")
     return frames, memory
 
 roots = [Path(arg) for arg in sys.argv[1:]]

@@ -1,14 +1,30 @@
-# Unreal Stylized Tools
+# VRL Stylized Tools v0.9.0-beta
 
-**VRL Stylized Tools** is a character shading toolkit for **Unreal Engine 5.9**. Convert a character to Toon materials, shape its face and hair shadows, then freeze an animation frame and rotate the light to inspect how the shadows meet.
+**Unreal Engine 5.9.0 · Windows x64 · Editor and runtime plugin**
 
-The project includes a C++ Slate editor, runtime components, HLSL shading code, Python material builders and a sample level. It adapts the workflows of the Unity version to Unreal's material system and scene captures.
+Convert character materials, shape face and fringe shadows, and compare the result while scrubbing an animation or rotating the key light. The Slate editor handles authoring. Runtime components drive lighting, face and hair tracking and screen effects.
 
-[Quick start](#quick-start) · [Feature guide](#feature-guide) · [Face and hair](#face-and-hair) · [Before and after](#before-and-after) · [Development](#development)
+[Installation and upgrades](INSTALLATION.md) · [Known issues](KNOWN_ISSUES.md) · [Changelog](CHANGELOG.md) · [Performance](RUNTIME_PERFORMANCE.md) · [Crowd benchmark](STRESS_TEST.md)
+
+[Download v0.9.0-beta for Win64](https://github.com/XinyiRan0001/UnrealStylizedTools/releases/tag/v0.9.0-beta) · Choose the plugin ZIP under **Assets** for a precompiled install.
 
 ## Quick start
 
-The tested setup is Windows with Unreal Engine 5.9 and a C++ toolchain configured for Unreal. For a standalone install, copy [Plugins/VRLStylized](Plugins/VRLStylized) into your project's Plugins directory. Close the editor and rebuild the Editor target if needed. Enable **VRL Stylized** and open **Tools → VRL Stylized Tools**. Templates, render targets and parameter collections live in the plugin under **/VRLStylized/Core**. No sample map or Python generation step is required.
+**Using the precompiled plugin** — Close the editor. Extract `VRLStylized-v0.9.0-beta-UE5.9-Win64.zip` into the project's `Plugins` directory. Confirm `Plugins/VRLStylized/VRLStylized.uplugin` exists and keep the packaged Intermediate folder. Enable **VRL Stylized** in **Edit > Plugins**, restart and open **Tools > VRL Stylized Tools**. The tested editor build ID is 61469031.
+
+**Using source** — Copy the [plugin source](Plugins/VRLStylized) into a C++ host and rebuild the Editor target with a matching Unreal toolchain. The [installation guide](INSTALLATION.md) covers upgrades, verification and rollback.
+
+The plugin ships its core materials under `/VRLStylized/Core`. Bring your own character. The repository's sample scene, character assets and test harness are separate. No material generation step is required for the supplied templates.
+
+### First character
+
+1. Select the character root in the Outliner and click **Use selected model**. Include the head, hair and clothing in the same hierarchy. Check **Material to edit** to confirm which component and slot you are changing.
+2. In **Setup**, run **Automated Character Validation > Validate Character**. For an imported character, use **Apply Toon to selected models** or **Apply Toon to This Slot**. Supported base textures and tints are carried over. Check the conversion summary for unsupported slots.
+3. Select the face slot and choose **Apply Body Skin to This Slot** if needed. Follow [Face and hair](#face-and-hair) for calibration. On the sample character, inspect the existing materials before converting anything.
+4. In **Lighting**, choose a directional light and click **Add Lighting Controller**. Rotate the light to check the shading. Enable viewport **Realtime** for live previews.
+5. Use **Save All** to keep generated assets and level bindings. To return to the recorded assignments, choose **Restore originals and end comparison**. Generated assets remain available for reuse.
+
+### Sample project from source
 
 To build the sample project instead, run the following commands.
 
@@ -19,12 +35,6 @@ cd UnrealStylizedTools
 ```
 
 Adjust the engine path to your installation. Close the editor before building. Open [UnrealStylizedTools.uproject](UnrealStylizedTools.uproject), load **/Game/NewMap** and choose **Tools → VRL Stylized Tools**. The generated materials are included. You can start without running a Python builder.
-
-1. Select the character root in the Outliner and click **Use selected model**. Include the head, hair and clothing in the same hierarchy. Check **Material to edit** to confirm which component and slot you are changing.
-2. In **Setup**, run **Automated Character Validation > Validate Character**. For an imported character, use **Apply Toon to selected models** or **Apply Toon to This Slot**. Supported base textures and tints are carried over. Check the conversion summary for unsupported slots.
-3. Select the face slot and choose **Apply Body Skin to This Slot** if needed. Follow [Face and hair](#face-and-hair) for calibration. On the sample character, inspect the existing materials before converting anything.
-4. In **Lighting**, choose a directional light and click **Add Lighting Controller**. Rotate the light to check the shading. Enable viewport **Realtime** for live previews.
-5. Use **Save All** to keep generated assets and level bindings. To return to the recorded assignments, choose **Restore originals and end comparison**. Generated assets remain available for reuse.
 
 ### Adapting a different character
 
@@ -194,11 +204,42 @@ The Unlit shader compares receiver depth against a light-space capture. This add
 
 ## Performance and presets
 
+In **Rendering > Performance Scalability Settings**, choose Low, Medium, High or Cinematic for the current world. High is the default. Save the level to persist the choice. Use **Set VRL Quality** in Blueprint to switch at runtime. These settings control live fringe masks and screen effects. The material optimization presets below edit individual features.
+
+| Tier | Live hair mask | Contact Shadow | Stylized Bloom |
+| --- | ---: | --- | --- |
+| Low | 128² | Paused | Paused |
+| Medium | 256² | Paused | As configured |
+| High | 512² | As configured | As configured |
+| Cinematic | 1024² | As configured | As configured |
+
+Test the mask in Play. Motion can force frequent captures even on Low. See [quality behavior](RUNTIME_PERFORMANCE.md) and the [animated stress test](STRESS_TEST.md).
+
 Run **Analyze Current Model** after edits. Texture estimates count assigned mip chains and exclude render targets. Use an on-device profiler to measure GPU time and residency.
 
 **Shader Feature Optimization** offers Standard, Mobile and High Quality. Standard disables hair flow. Mobile reduces more shading layers. High Quality restores values reduced by the window when they have not been edited since. Save a character preset before making batch changes.
 
 **Character Preset Manager** maps materials by identity, name and role. Review ambiguous matches and skip unrelated slots. Lighting and rendering options affect the scene. Use **Material Presets** for individual styles.
+
+## Standalone plugin validation
+
+The v0.9.0-beta archive was extracted and tested without compiling in a fresh Blueprint-only host. The checks loaded 33 core assets, checked package dependencies, opened the Slate panel, exercised navigation and favorites, and verified a converted tint and Medium quality after reopening the level in a new process. Ten editor automation tests reported success. Manny and Quinn each converted two material slots from the installed High Characters template. The imported Body fixture was skipped because it requires the sample project.
+
+This check covers the editor. The [Shipping regression](SHIPPING_VALIDATION.md) and [stress test](STRESS_TEST.md) use the sample project. Validate a cooked build of your own map before deployment.
+
+Use a clean Win64 package built for the same Unreal Engine build as the destination project. For a precompiled install, copy the complete package into `Plugins/VRLStylized` with the editor closed. The descriptor belongs directly inside that folder. Keep the packaged binaries, intermediate build metadata, content, shaders and source together. Enable VRL Stylized, restart the editor and open **Tools > VRL Stylized Tools**.
+
+To rebuild and test from the repository root, use PowerShell and a new output path. Building requires the Unreal C++ toolchain. The validation script runs a precompiled package in a fresh Blueprint project and leaves logs and test assets in the printed directory.
+
+```powershell
+$engine = "$HOME/Epic Games/UE_5.9/Engine"
+$package = Join-Path $env:TEMP ("VRLPackage-" + [guid]::NewGuid().ToString('N').Substring(0,8))
+& "$engine/Build/BatchFiles/RunUAT.bat" BuildPlugin "-Plugin=$PWD/Plugins/VRLStylized/VRLStylized.uplugin" "-Package=$package" -TargetPlatforms=Win64 -HostPlatforms=Win64 -Rocket -NoP4
+if ($LASTEXITCODE) { throw "Plugin build failed" }
+./ValidatePlugin.ps1 -Engine $engine -Package $package -TemplateCharacters
+```
+
+Omit `-TemplateCharacters` if the High Characters template is unavailable. The optional test mounts the installed template content temporarily for Manny and Quinn. The asset check reads [the core asset manifest](Tests/core_assets.txt) and rejects hard or soft package dependencies on `/Game/`. The editor test converts a generated material, saves its measured tint on a separate Body Skin instance, then reloads that instance and its level in another process. Conditional tests requiring the original sample assets may skip those cases. This test does not launch a cooked game or verify visual quality.
 
 ## Development
 

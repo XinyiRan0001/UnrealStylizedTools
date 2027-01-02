@@ -33,3 +33,13 @@ GameDefaultMap=/Game/NewMap
 +PackageRedirects=(OldName="/Game/VRL/T_MatCapSatin",NewName="/VRLStylized/Core/T_MatCapSatin")
 +PackageRedirects=(OldName="/Game/VRL/T_MatCapSteel",NewName="/VRLStylized/Core/T_MatCapSteel")
 +PackageRedirects=(OldName="/Game/VRL/T_VRLFaceSDF",NewName="/VRLStylized/Core/T_VRLFaceSDF")
+
+; DX12 sample only. Keep PSO compilation asynchronous and bound resident entries.
+[SystemSettings]
+r.PSOPrecaching=1
+r.PSOPrecache.Components=1
+r.PSOPrecache.DrawnComponentBoostStrategy=1
+r.PSOPrecache.BoostThreadPriorityForHighestPriorityRequests=1
+r.PSOPrecache.KeepInMemoryUntilUsed=2
+r.PSOPrecache.KeepInMemoryGraphicsMaxNum=256
+r.PSOPrecache.KeepInMemoryComputeMaxNum=64

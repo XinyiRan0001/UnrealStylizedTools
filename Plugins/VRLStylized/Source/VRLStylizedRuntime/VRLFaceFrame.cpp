@@ -1,4 +1,7 @@
 #include "VRLFaceFrame.h"
+#include "VRLInnerOutline.h"
+#include "UObject/Package.h"
+#include "HAL/IConsoleManager.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/SkeletalMesh.h"
 #include "Components/SceneCaptureComponent2D.h"
@@ -11,6 +14,21 @@
 #include "GameFramework/Actor.h"
 #include "Modules/ModuleManager.h"
 IMPLEMENT_MODULE(FDefaultModuleImpl, VRLStylizedRuntime)
+
+namespace {
+TAutoConsoleVariable<int32> VRLIdleHair(TEXT("r.VRL.IdleHairFrames"),8,
+    TEXT("Maximum stationary hair capture interval in frames. 4 restores the original cadence. 1 captures every tick."));
+TAutoConsoleVariable<int32> VRLHiddenHair(TEXT("r.VRL.OffscreenHairFrames"),24,
+    TEXT("Stationary hair refresh limit outside the main view. 0 disables the offscreen extension."));
+TAutoConsoleVariable<int32> VRLPriority(TEXT("r.VRL.PrioritizeFacePSO"),1,
+    TEXT("Prioritize pending render pipelines for visible face and fringe components at registration."));
+void PrioritizeVRLMesh(UMeshComponent* Mesh){
+#if UE_WITH_PSO_PRECACHING
+    if(IsValid(Mesh) && Mesh->IsRegistered() && Mesh->IsVisible() && !Mesh->bHiddenInGame && Mesh->IsPSOPrecaching())
+        Mesh->CheckPSOPrecachingAndBoostPriority(EPSOPrecachePriority::Highest);
+#endif
+}
+}
 
 UVRLFaceFrame::UVRLFaceFrame()
 {
@@ -89,6 +107,8 @@ void UVRLFaceFrame::StopHair()
     Capture=nullptr;
     bHairPaused=false;
     LastHairPose.Reset();
+    NextIdleRefresh=0;
+    bHairWasOffscreen=false;
     CurrentHairPose.Reset();
     if(LiveMI && Bound.IsValid() && Bound->GetMaterial(LiveSlot)==LiveMI)
         Bound->SetMaterial(LiveSlot,ParentMI);
@@ -149,6 +169,11 @@ bool UVRLFaceFrame::UpdateHair(const FVector& Origin,const FVector& Right,const 
         if(Capture) StopHair();
         return false;
     }
+    // Keep shader bindings intact while asynchronous DX12 pipeline work completes.
+    if(World->IsGameWorld() && !Capture && !M->GetSceneProxy() && M->IsPSOPrecaching()){
+        if(VRLPriority.GetValueOnGameThread())PrioritizeVRLMesh(M);
+        return false;
+    }
     TArray<FVRLHairPart> Visible;
     auto Add=[&](const FVRLHairPart& Part){
         auto* S=Part.Mesh.Get();
@@ -180,6 +205,9 @@ bool UVRLFaceFrame::UpdateHair(const FVector& Origin,const FVector& Right,const 
         if(Capture) StopHair();
         return false;
     }
+    const auto* State=World->GetSubsystem<UVRLQualityState>();
+    const auto Tier=State && State->Owner.IsValid()?State->Tier:EVRLQuality::High;
+    const int Pixels=128 << int(Tier);
     if(!Capture){
         auto* RT=EditorMask.Get();
         LiveSlot=HairSlot;
@@ -189,10 +217,16 @@ bool UVRLFaceFrame::UpdateHair(const FVector& Origin,const FVector& Right,const 
             RT=NewObject<UTextureRenderTarget2D>(this,NAME_None,RF_Transient);
             RT->ClearColor=FLinearColor::Black;
             RT->bAutoGenerateMips=true;
-            RT->InitCustomFormat(512,512,PF_B8G8R8A8,true);
+            RT->InitCustomFormat(Pixels,Pixels,PF_B8G8R8A8,true);
             RT->UpdateResourceImmediate(true);
             ParentMI=Material;
-            LiveMI=UMaterialInstanceDynamic::Create(Material,this);
+            // An existing MID cannot reliably parent a second MID. Preserve the
+            // supplied uniforms but keep each runtime render target private.
+            UMaterialInterface* Base=Material;
+            while(auto* Instance=Cast<UMaterialInstanceDynamic>(Base))Base=Instance->Parent;
+            if(!Base){StopHair();return false;}
+            LiveMI=UMaterialInstanceDynamic::Create(Base,this);
+            if(Base!=Material)LiveMI->CopyMaterialUniformParameters(Material);
             LiveMI->SetTextureParameterValue(TEXT("FringeLive"),RT);
             M->SetMaterial(HairSlot,LiveMI);
         }
@@ -231,11 +265,26 @@ bool UVRLFaceFrame::UpdateHair(const FVector& Origin,const FVector& Right,const 
             bHairPaused=true;
             return false;
         }
+        if(auto* RT=Capture->TextureTarget.Get();RT && RT->SizeX!=Pixels){
+            RT->ResizeTarget(Pixels,Pixels);
+            CaptureFrame=MAX_uint64;
+        }
         if(bHairPaused){
             bHairPaused=false;
             CaptureFrame=MAX_uint64;
         }
         if(CaptureFrame!=GFrameCounter){
+            int Interval=FMath::Clamp(VRLIdleHair.GetValueOnGameThread(),1,60);
+            if(Interval>1){
+                if(Tier==EVRLQuality::Low)Interval=FMath::Max(16,Interval);
+                if(Tier==EVRLQuality::Medium)Interval=FMath::Max(12,Interval);
+                if(Tier==EVRLQuality::Cinematic)Interval=1;
+            }
+            const int Hidden=FMath::Clamp(VRLHiddenHair.GetValueOnGameThread(),0,120);
+            const bool Offscreen=Hidden>0 && World->GetTimeSeconds()-M->GetLastRenderTimeOnScreen()>.35;
+            if(Offscreen && Interval>1)Interval=FMath::Max(Interval,Hidden);
+            const bool Reentered=bHairWasOffscreen && !Offscreen;
+            bHairWasOffscreen=Offscreen;
             CurrentHairPose.Reset();
             CurrentHairPose.Emplace(FRotationMatrix::MakeFromXY(-Forward,-Right).ToQuat(),Origin,FVector(Right.Size()));
             for(const auto& Ref:ActiveMeshes){
@@ -244,11 +293,20 @@ bool UVRLFaceFrame::UpdateHair(const FVector& Origin,const FVector& Right,const 
                 if(auto* Skin=Cast<USkinnedMeshComponent>(Source)){
                     if(auto* Leader=Skin->LeaderPoseComponent.Get())Skin=Leader;
                     CurrentHairPose.Append(Skin->GetComponentSpaceTransforms());
+
+                    // Cloth and morphs can change silhouettes independently from bone motion.
+                    if(auto* Skel=Cast<USkeletalMeshComponent>(Source)){
+                        if(Skel->GetSkeletalMeshAsset() && Skel->GetSkeletalMeshAsset()->HasActiveClothingAssets())
+                            Interval=FMath::Min(Interval,4);
+                        CurrentHairPose.Emplace(FQuat::Identity,FVector(Skel->ActiveMorphTargets.Num(),0,0));
+                        if(Skel->ActiveMorphTargets.Num())Interval=1;
+                    }
                 }
             }
             // Bound reuse for non-bone changes such as material or cloth animation.
             // Force a second capture after registration while render proxies settle.
-            if(CaptureFrame!=MAX_uint64 && GFrameCounter-CaptureFrame<4 &&
+            if(!Reentered && CaptureFrame!=MAX_uint64 && GFrameCounter<NextIdleRefresh &&
+               GFrameCounter-CaptureFrame<uint64(Interval) &&
                CurrentHairPose.Num()==LastHairPose.Num()){
                 bool Same=true;
                 for(int32 I=0;I<CurrentHairPose.Num();++I){
@@ -256,6 +314,9 @@ bool UVRLFaceFrame::UpdateHair(const FVector& Origin,const FVector& Right,const 
                 }
                 if(Same)return true;
             }
+            // Offset idle refreshes across instances. Changed poses always render this frame.
+            const uint64 Phase=uint64(GetUniqueID())%Interval;
+            NextIdleRefresh=GFrameCounter+1+(Phase+Interval-(GFrameCounter+1)%Interval)%Interval;
             if(CaptureFrame!=MAX_uint64)Swap(CurrentHairPose,LastHairPose);
             else LastHairPose.Reset();
         }
@@ -268,6 +329,7 @@ bool UVRLFaceFrame::UpdateHair(const FVector& Origin,const FVector& Right,const 
         Capture->OrthoWidth=Width;
         Capture->SetWorldLocationAndRotation(Origin+Forward*Width,FRotationMatrix::MakeFromXY(-Forward,-Right).Rotator());
         Capture->CaptureScene();
+        ++HairCaptureCount;
     }
     return true;
 }
@@ -364,12 +426,12 @@ void UVRLFaceFrame::UpdateMouth(USkeletalMeshComponent* M){
     MouthState+=(Desired-MouthState)*Alpha;
     for(int I=0;I<4;++I)if(FMath::Abs(MouthState[I]-Desired[I])<.0001f)MouthState[I]=Desired[I];
     const float Scale=FMath::Clamp(LipMotionStrength,0.f,2.f)*FMath::Clamp(LipSpan,.005f,.08f);
-    TArray<float> V={4.f+FMath::Clamp(LipCenter,0.f,1.f),FMath::Clamp(LipSpan,.005f,.08f),
+    MouthScratch={4.f+FMath::Clamp(LipCenter,0.f,1.f),FMath::Clamp(LipSpan,.005f,.08f),
         Scale*(.44f*MouthState.X+.32f*MouthState.W),
         Scale*(1.55f*MouthState.X*FMath::Clamp(JawInfluence,0.f,2.f)-.18f*MouthState.W),
         Scale*(.42f*MouthState.Y-.20f*MouthState.Z)*FMath::Clamp(LipVolume,0.f,2.f),
         Scale*(.34f*MouthState.Z-.18f*MouthState.Y)};
-    M->SetCustomPrimitiveDataFloatArray(24,V);
+    M->SetCustomPrimitiveDataFloatArray(24,MouthScratch);
 }
 void UVRLFaceFrame::ClearFrame()
 {
@@ -404,7 +466,8 @@ bool UVRLFaceFrame::Refresh()
         const auto& Data=M->GetCustomPrimitiveData().Data;
         for(int32 i=12;i<=23;++i) Original.Add(Data.IsValidIndex(i)?Data[i]:0.f);
     }
-    TArray<float> Values=Original;
+    FaceScratch=Original;
+    auto& Values=FaceScratch;
     auto Put=[&Values](int32 I,FVector V){Values[I]=V.X;Values[I+1]=V.Y;Values[I+2]=V.Z;};
     Put(0,(A+B)*.5-M->Bounds.Origin);
     Put(4,R);
@@ -458,6 +521,13 @@ void UVRLFaceFrame::OnRegister()
         }));
 #endif
     if(!Target && GetOwner()) Target=GetOwner()->FindComponentByClass<USkeletalMeshComponent>();
+    if(GetWorld() && GetWorld()->IsGameWorld() && GetWorld()->GetNetMode()!=NM_DedicatedServer && VRLPriority.GetValueOnGameThread()){
+        PrioritizeVRLMesh(Target.Get());
+        if(DynamicHair){
+            PrioritizeVRLMesh(HairSource.Get());
+            for(auto& Part:HairParts)PrioritizeVRLMesh(Part.Mesh.Get());
+        }
+    }
     if(!DynamicHair) Refresh();
 }
 void UVRLFaceFrame::OnUnregister()

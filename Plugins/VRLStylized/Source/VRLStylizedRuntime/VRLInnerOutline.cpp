@@ -1,4 +1,5 @@
 #include "VRLInnerOutline.h"
+#include "UObject/Package.h"
 #include "VRLLightingController.h"
 #include "EngineUtils.h"
 #include "UObject/ObjectSaveContext.h"
@@ -115,13 +116,29 @@ void AVRLInnerOutline::UnregisterAllComponents(bool bForReregister)
     UpdateFeatureCopies(true);
     FTSTicker::GetCoreTicker().RemoveTicker(EditorTick);
     EditorTick.Reset();
+    if(auto* World=GetWorld())
+        if(auto* State=World->GetSubsystem<UVRLQualityState>();State && State->Owner.Get()==this){
+            State->Owner.Reset();
+            State->Tier=EVRLQuality::High;
+        }
     Super::UnregisterAllComponents(bForReregister);
+}
+
+void AVRLInnerOutline::SetVRLQuality(EVRLQuality NewQuality)
+{
+    Quality=NewQuality;
+    if(GetWorld())Refresh();
 }
 
 void AVRLInnerOutline::Refresh()
 {
     Capture->bCaptureEveryFrame=false;
     Composite->bEnabled=false;
+    if(auto* World=GetWorld())
+        if(auto* State=World->GetSubsystem<UVRLQualityState>()){
+            State->Owner=this;
+            State->Tier=Quality;
+        }
     const bool Masked=GradeActive() && bCharacterOnly;
     const bool Filtered=Masked && !CharacterLayers.IsEmpty();
     const bool NeedNormals=bInnerOutline || ContactActive() || RimActive() || RevealActive() || (Masked && !Filtered);

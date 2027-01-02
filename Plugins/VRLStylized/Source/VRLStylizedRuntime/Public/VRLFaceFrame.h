@@ -35,6 +35,7 @@ public:
     UPROPERTY() TObjectPtr<class UMaterialInterface> HairMaterial;
     UPROPERTY() TObjectPtr<class UMaterialInterface> CasterMaterial;
     bool HasHairSource() const;
+    uint64 GetHairCaptureCount() const {return HairCaptureCount;}
     UPROPERTY() int32 HairSlot=INDEX_NONE;
     UPROPERTY() TObjectPtr<class UTextureRenderTarget2D> EditorMask;
     bool IsCapturingHair() const {return Capture!=nullptr && !bHairPaused;}
@@ -94,6 +95,11 @@ private:
     TArray<FTransform> LastHairPose;
     TArray<FTransform> CurrentHairPose;
     uint64 CaptureFrame=MAX_uint64;
+    uint64 HairCaptureCount=0;
+    uint64 NextIdleRefresh=0;
+    bool bHairWasOffscreen=false;
+    TArray<float> FaceScratch;
+    TArray<float> MouthScratch;
     void StopHair();
     bool UpdateHair(const FVector& Origin,const FVector& Right,const FVector& Forward);
     TMap<TWeakObjectPtr<UMeshComponent>,TArray<float>> SavedNormals;

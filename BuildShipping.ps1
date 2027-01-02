@@ -1,5 +1,7 @@
-param([string]$Engine="$HOME\Epic Games\UE_5.9\Engine",[switch]$Probe,[switch]$DX11,[switch]$Profile)
-if($Profile){$Probe=$true}
+param([string]$Engine="$HOME\Epic Games\UE_5.9\Engine",[switch]$Probe,[switch]$DX11,[switch]$Profile,[switch]$Speech,[switch]$Stress)
+if($Profile -or $Stress){$Probe=$true}
+$cookOptions=@()
+if($Stress){$cookOptions+=("-AdditionalCookerOptions=-CookDir="+(Join-Path $PSScriptRoot "Content/Character/final-repaired/SkeletalMeshes"))}
 $ErrorActionPreference='Stop'
 Push-Location $PSScriptRoot
 $previous=$env:VRL_SHIPPING_PROBE
@@ -15,10 +17,12 @@ try {
     if($LASTEXITCODE){throw 'Game build failed'}
     $defines='Intermediate/Build/Win64/x64/UnrealGame/Shipping/UnrealStylizedTools/Definitions.UnrealStylizedTools.h'
     if(!(Select-String -LiteralPath $defines -SimpleMatch "#define VRL_SHIPPING_PROBE $env:VRL_SHIPPING_PROBE" -Quiet)){throw 'Unexpected validation configuration'}
-    & "$Engine/Build/BatchFiles/RunUAT.bat" BuildCookRun "-project=$project" -noP4 -unattended -platform=Win64 -clientconfig=Shipping -skipbuild -nocompileeditor -cook -map=/Game/NewMap -stage -pak -iostore -package -archive "-archivedirectory=$out" -utf8output
+    $maps=if($Speech -and $Probe){'-map=/Game/NewMap+/Game/VRoidTest/Regression/ShippingFace'}else{'-map=/Game/NewMap'}
+    & "$Engine/Build/BatchFiles/RunUAT.bat" BuildCookRun "-project=$project" -noP4 -unattended -platform=Win64 -clientconfig=Shipping -skipbuild -nocompileeditor -cook $maps @cookOptions -stage -pak -iostore -package -archive "-archivedirectory=$out" -utf8output
     if($LASTEXITCODE){throw 'Packaging failed'}
     $exe=Get-Item "$out/Windows/UnrealStylizedTools/Binaries/Win64/UnrealStylizedTools-Win64-Shipping.exe"
     if((Get-FileHash $exe.FullName).Hash -ne (Get-FileHash "Binaries/Win64/$($exe.Name)").Hash){throw 'Staged executable mismatch'}
+    if($Stress){return}
     if($Probe){
         $user=Join-Path $PSScriptRoot ("Saved/Run-"+(Get-Date -Format yyyyMMdd-HHmmss))
         $rhi=if($DX11){'-d3d11'}else{'-d3d12'}
@@ -35,6 +39,7 @@ try {
         & python Tests/compare_shipping.py "$user/Saved/VRLValidation"
         if($LASTEXITCODE){throw 'Incomplete captures or missing dependencies'}
         Write-Output "Compare images and changes.csv in $user/Saved/VRLValidation"
+        if($Speech){& "$PSScriptRoot/Tests/RunShippingProbe.ps1" -Speech -DX11:$DX11}
     }
 } finally {
     $env:VRL_SHIPPING_PROBE=$previous
