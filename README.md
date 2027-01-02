@@ -21,7 +21,7 @@ cd UnrealStylizedTools
 Adjust the engine path to your installation. Close the editor before building. Open [UnrealStylizedTools.uproject](UnrealStylizedTools.uproject), load **/Game/NewMap** and choose **Tools → VRL Stylized Tools**. The generated materials are included. You can start without running a Python builder.
 
 1. Select the character root in the Outliner and click **Use selected model**. Include the head, hair and clothing in the same hierarchy. Check **Material to edit** to confirm which component and slot you are changing.
-2. In **Setup**, run **Model Compatibility Checker**. For an imported character, use **Apply Toon to selected models** or **Apply Toon to This Slot**. Supported base textures and tints are carried over. Check the conversion summary for unsupported slots.
+2. In **Setup**, run **Automated Character Validation > Validate Character**. For an imported character, use **Apply Toon to selected models** or **Apply Toon to This Slot**. Supported base textures and tints are carried over. Check the conversion summary for unsupported slots.
 3. Select the face slot and choose **Apply Body Skin to This Slot** if needed. Follow [Face and hair](#face-and-hair) for calibration. On the sample character, inspect the existing materials before converting anything.
 4. In **Lighting**, choose a directional light and click **Add Lighting Controller**. Rotate the light to check the shading. Enable viewport **Realtime** for live previews.
 5. Use **Save All** to keep generated assets and level bindings. To return to the recorded assignments, choose **Restore originals and end comparison**. Generated assets remain available for reuse.
@@ -33,6 +33,18 @@ Start with the imported actors in the level. If only one hair or clothing piece 
 The compatibility checker and converter inspect simple Base Color inputs, including a texture multiplied by a tint, and common texture and color parameter names. For custom graphs, expose a non-virtual sRGB Texture2D as **Base Texture** and an optional **Base Color Factor**. Procedural layers, UV transforms and paint masks may require manual adjustments. Opaque, Masked and Translucent surfaces retain their blend mode. Translucent opacity uses Albedo alpha multiplied by Base Tint alpha. Separate opacity maps, refraction and procedural opacity are not transferred. Other blend modes keep their original materials.
 
 **Automatic skin detection.** Select the attached character root and choose **Setup > Apply Toon to selected models**. The converter checks material and slot names such as Face, Body, Skin and VRoid SKIN, excludes common facial features and clothing, and upgrades matching Toon slots to Body Skin. Review ambiguous names before saving. For unnamed skin slots, use **Apply Body Skin to This Slot** manually.
+
+### Automated Character Validation
+
+Select one character root in **Setup > Automated Character Validation** and click **Validate Character**. Include attached parts under the same root. **Sample UV overlap** adds a sampled UV0 check. **Ping** selects the component owner and focuses the relevant slot. Run validation again after editing.
+
+**Auto Fix and Revalidate** scans the current selection again in edit mode. One undo step covers successful repairs. Save the level after reviewing the results.
+
+- Recover empty material slots only when the component backup has the same slot name and index and a valid original material.
+- Recover missing head and eye bindings from recognized anchors. Manual markers are preserved.
+- Match dynamic lip calibration to the assigned anatomical SDF when exactly one active face has valid baked detail data.
+
+Shading classifications, skin shadow differences, alpha changes, hair bindings and missing mouth morphs require review. The checker compares settings and bindings. Inspect the actual result in Before / After, especially on shared UV atlases. Auto Fix does not rewrite textures, reimport meshes or run Automatic Character Setup.
 
 ### Automatic Character Setup
 
@@ -51,16 +63,24 @@ Use **Calibrate from eye bones** for a rig with distinct eye anchors. Namespaces
 
 ## Feature guide
 
-Use the panel search to find a control by name. Pin frequently used sections to Favorites. A material edit affects every mesh using that instance.
+The target, material slot and **Before / After** shortcut stay at the top. A material edit affects every mesh using that instance. Check the status message below the controls after each action.
+
+- **Basic** hides specialized groups. **Advanced** shows every group on the active tab. The editor remembers this preference per project.
+- Search across tabs using group names, common parameter labels, shader keys or actions. Try `Lip Motion Strength` or `HairRingSoftness`. Matching groups open automatically. Clear the search to restore their previous state. Some controls require a particular material or enabled feature.
+- **Pin** saves a group. The **+** beside a material number or color saves a shortcut to that control. Open **Favorites** to use these shortcuts or filter pinned groups. Use **-** to remove a shortcut.
+- **Reset** beside a material control copies the parent value. It affects linked skin settings when Live Skin Sync is enabled. Use Ctrl+Z to undo.
+- **Expand** and **Collapse** affect the visible groups. Choose a tab to leave search or Favorites.
 
 | Tab | What you can do |
 | --- | --- |
 | **Setup** | Check UV0, normals, tangents, skeleton bindings and material slots. Convert individual slots or multiple models, compare Original, Toon and Cool / Warm, restore backed-up assignments and open the split view. |
 | **Material** | Edit base color, texture simplification, color steps, saturation, light bands, ramps, shadow boundaries, shadow masks, normals, highlights, emission, rim lighting and outlines. |
-| **Character** | Calibrate the head, generate a face SDF, position eye shadows, bake or animate bangs shadows, blend shadows and bind animation-driven outlines. |
+| **Face & Eyes** | Calibrate face shading, generate the SDF, adjust lip motion and place eye shadows. |
+| **Hair** | Edit hair highlights and transparency roles, bake bangs shadows or bind moving hair. |
+| **Motion** | Open Before / After for animation preview, pose freezing and shadow comparison. Configure animation-driven outlines. |
 | **Lighting** | Control the directional key, fill and rim. Try Studio, Daylight, Sunset or Night. Restore the original key or use material-local lighting when no controller is active. |
 | **Rendering** | Inspect debug views and configure inner outlines, screen-space rim, contact shadows, brow visibility, bloom, grading and the preview environment. |
-| **Performance** | Inspect LOD 0 triangles, renderers, slots, materials, texture estimates and active features. Review optimization changes before applying them. |
+| **Diagnostics** | Inspect LOD 0 triangles, renderers, slots, materials, texture estimates and active features. Review optimization changes before applying them. |
 | **Presets** | Save and apply material styles, local skin settings or a character preset. Review role mappings and optionally include scene lighting and shared rendering settings. |
 
 ### Material controls
@@ -89,7 +109,7 @@ Empty masks act as white. Disable sRGB for data masks. **Create and Assign Linea
 
 ### Face SDF and eyes
 
-1. Start in a neutral pose. In **Character → Face shading**, calibrate from eye bones, manual eye anchors or both socket UV regions. Calibration measures the selected LOD 0 skin section in eye spans and fits projection width, height, both shifts and depth. For an existing binding, click **Refit Face Projection** to measure again without replacing the anchors. Use the tracked-frame flip if the projection faces backwards, then refit. The fit changes the material instance, so use separate instances for different heads. If there are too few usable vertices, the previous projection is retained.
+1. Start in a neutral pose. In **Face & Eyes → Face shading**, calibrate from eye bones, manual eye anchors or both socket UV regions. Calibration measures the selected LOD 0 skin section in eye spans and fits projection width, height, both shifts and depth. For an existing binding, click **Refit Face Projection** to measure again without replacing the anchors. Use the tracked-frame flip if the projection faces backwards, then refit. The fit changes the material instance, so use separate instances for different heads. If there are too few usable vertices, the previous projection is retained.
 2. Check **Preview Face Coverage**. Click **Generate and Apply Anatomical SDF** for a new texture, then **Save All**. For a draft, click **Preview Anatomical Curve Only** to sample the nose and cheeks of the selected skin slot. The estimate uses the current projection and a neutral expression. A flat or heavily stylized nose may need manual refinement. Drag control points or edit their tangents. **Undo Edit** restores the previous curve. **Load Curve** reads the curve stored with a generated texture. To apply the preview, click **Generate and assign Face SDF**. The signed distance field controls where the light-to-shadow transition crosses the face.
 3. Use **Contour Smoothness** to round the boundary before baking. Cyan is the editable curve and gold is the filtered result. Zero follows the original keys. **Load Curve** restores both the original keys and the smoothing value (zero for older assets). **Generate and assign Face SDF** creates a new 512 x 512 linear half-float texture. **Shadow Softness** adjusts the light transition live without rebaking. The shader applies a pixel-scale minimum to reduce aliasing on hard edges. Adjust strength, offset and vertical light influence. **Clean Face Lighting** suppresses competing highlights. **Match Material Shadows** shares the material palette. Disable it to choose a separate face tint.
 4. Use **Socket UV Regions → Open UV Region Picker** to locate both eyes on UV0. Inspect **Socket Mask**, then adjust socket fill, lid shadow height, angle, softness, pupil projection size and light response. These controls preserve the eye artwork.
@@ -100,7 +120,7 @@ Empty masks act as white. Disable sRGB for data masks. **Create and Assign Linea
 
 ### Dynamic Facial SDF
 
-Select the calibrated face slot in **Character > Dynamic Facial SDF** and enable the effect. **Auto Detect Morph Targets** reads the face mesh and the assigned SDF's stored lip position and width. Generate an anatomical SDF with visible lip detail first. Save the level to keep the face component settings. Use **Debug Mouth Preview** in edit mode to animate one detected shape for two seconds.
+Select the calibrated face slot in **Face & Eyes > Dynamic Facial SDF** and enable the effect. **Auto Detect Morph Targets** reads the face mesh and the assigned SDF's stored lip position and width. Generate an anatomical SDF with visible lip detail first. Save the level to keep the face component settings. Use **Debug Mouth Preview** in edit mode to animate one detected shape for two seconds.
 
 Runtime reads evaluated morph weights and component overrides, including common VRoid Fcl_MTH vowels, jawOpen, mouthPucker, mouthFunnel, mouthSmile and selected viseme names. **Lip Motion Strength** scales the local displacement. **Lip Volume** controls rounding and stretching. **Jaw Influence** controls lower-lip travel and **Expression Smoothing** is a response time in seconds (zero for immediate response). A GPU warp adjusts the face distance field around the mouth. No texture is baked per frame. Custom Primitive Data indices 24 through 29 are reserved on enabled face meshes.
 
@@ -108,7 +128,7 @@ This effect requires animated morphs. It does not infer speech from audio, solve
 
 ### Bangs Shadow
 
-1. Keep the character root targeted and the calibrated face slot selected. Under **Character → Bangs Shadow**, choose **Bangs material**. Check **Source meshes** and the zero-based slot numbers.
+1. Keep the character root targeted and the calibrated face slot selected. Under **Hair → Bangs Shadow**, choose **Bangs material**. Check **Source meshes** and the zero-based slot numbers.
 2. All slots using that material under the target contribute together. Static and skeletal meshes can contribute to the same mask. If the back hair uses the same material, assign a separate instance to the fringe first.
 3. Click **Bake and Assign Bangs Mask** for a fixed silhouette that moves with the light. Use **Preview Bangs Shadow** to check the projection. Tune tint, strength, light travel, vertical drop and edge softness.
 4. For animated hair, click **Dynamic Hair Shadow → Bind Dynamic Hair** in a neutral pose. Binding creates a baked fallback when needed. Disable **Enable Dynamic Hair Shadow** to use the fallback. Rebind after changing meshes or slot assignments.
@@ -118,7 +138,7 @@ Give each character its own face material instance. Legacy whole-mesh bindings r
 
 ### Hair Transparency
 
-Enable **Rendering > Hair Transparency** and set the inner-outline debug view to **Final**. In **Material > Hair Transparency**, assign **Bangs** to the fringe. Use **Bangs Strength** as a master multiplier and a red-channel mask to limit coverage.
+Enable **Rendering > Hair Transparency Pass** and set the inner-outline debug view to **Final**. In **Hair > Hair Transparency**, assign **Bangs** to the fringe. Use **Bangs Strength** as a master multiplier and a red-channel mask to limit coverage.
 
 Assign **Eyebrow**, **Eyelash**, **Eyeliner**, **Iris**, **Highlight** or **Sclera** to individual Toon material slots. Select **Dedicated Mesh** only for isolated features. On a shared face, choose **UV Regions** or **Painted Mask** to limit the effect. A shared material has one visibility setting for its selected regions. The original **Feature** role remains available.
 

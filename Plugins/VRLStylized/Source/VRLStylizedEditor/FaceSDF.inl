@@ -63,7 +63,9 @@ struct FVRLFaceBoundary
         for(auto K:Keys)S+=FString::Printf(TEXT("%.9g,%.9g,%.9g;"),K.X,K.Y,K.Z);
         return S;
     }
+    bool HasValidDetail=false;
     bool Load(UTexture2D* Tex){
+        HasValidDetail=false;
         if(!Tex)return false;
         FString S=Tex->GetPackage()->GetMetaData().GetValue(Tex,Tag);
         TArray<FString> Rows;
@@ -99,8 +101,10 @@ struct FVRLFaceBoundary
             for(int I=0;I<10;++I)
                 Valid&=LexTryParseString(Values[I],*Fields[I]) && FMath::IsFinite(Values[I]) && Values[I]>=0 && Values[I]<=2;
             if(Valid && Values[3]>=.005f && Values[3]<=.08f && Values[2]<=1 && Values[7]<=1 &&
-                Values[5]<=.04f && Values[6]<=.04f && Values[8]<=.04f && Values[9]<=.04f)
+                Values[5]<=.04f && Values[6]<=.04f && Values[8]<=.04f && Values[9]<=.04f){
+                HasValidDetail=true;
                 Detail={Values[0],Values[1],Values[2],Values[3],Values[4],Values[5],Values[6],Values[7],Values[8],Values[9]};
+            }
         }
         Keys=MoveTemp(Parsed);
         return true;

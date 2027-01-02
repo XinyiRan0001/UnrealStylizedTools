@@ -104,6 +104,7 @@ static FText T(const FString& S) { return FText::FromString(S); }
 #include "ToonRamp.inl"
 #include "SplitComparison.inl"
 #include "BatchMaterials.inl"
+#include "CharacterValidation.inl"
 #include "MultiModelTest.inl"
 #include "PresetStyles.inl"
 #include "ShaderPerformance.inl"
@@ -1594,12 +1595,7 @@ public:
         Mesh=Item.Part; Slot=Item.Index; Status.Empty();
         if (Current()) Navigate(1); else Navigate(0);
     }
-    void Navigate(int32 Next)
-    {
-        Page=Next; Favorites=false; Query.Empty();
-        if (Search) Search->SetText(FText::GetEmpty());
-        if (Scroll) Scroll->ScrollToStart();
-    }
+#include "PanelNavigation.inl"
     bool Favorite(const FString& Name) const
     {
         bool Value=false;
@@ -1642,7 +1638,7 @@ public:
         SCompoundWidget::Tick(Geometry,Now,Delta);
         if(MappingBox && (Page==6 || Favorites || !Query.IsEmpty()) && Now>=NextStyles && GEditor && !GEditor->PlayWorld){NextStyles=Now+.4;SyncStyles();}
         if(Page==3 || Favorites || !Query.IsEmpty())BindLighting();
-        if(EdgeDetails && Page==4 && GEditor && !GEditor->PlayWorld)BindEdges();
+        if(EdgeDetails && (Page==4 || Favorites || !Query.IsEmpty()) && GEditor && !GEditor->PlayWorld)BindEdges();
         if (!GEditor || GEditor->PlayWorld || Pinned || Drag || !GEditor->GetSelectedActors()) return;
         auto* A=GEditor->GetSelectedActors()->GetTop<AActor>();
         if(A!=Target.Get())
@@ -1664,10 +1660,22 @@ public:
                 .Visibility_Lambda([this](){return ViewIndex?EVisibility::Visible:EVisibility::Collapsed;})
                 +SHorizontalBox::Slot()[SNew(STextBlock).Text_Lambda([this](){return T(FString(TEXT("Debug - "))+Views[ViewIndex].Name);})]
                 +SHorizontalBox::Slot().AutoWidth()[SNew(SButton).Text(T(TEXT("Return to Final"))).OnClicked_Lambda([this](){SetGlobalDebug(0);return FReply::Handled();})]]
-            +SVerticalBox::Slot().FillHeight(1)[SAssignNew(Scroll,SScrollBox)+SScrollBox::Slot()[Sections]]];
-        Header->AddSlot().AutoHeight().Padding(2)[SNew(STextBlock).Text(T(TEXT("VRL Stylized Model"))).Font(FCoreStyle::GetDefaultFontStyle("Bold",13))];
+            +SVerticalBox::Slot().FillHeight(1)[SAssignNew(Scroll,SScrollBox)+SScrollBox::Slot()[Sections]]
+            +SVerticalBox::Slot().AutoHeight().Padding(2,4)[SNew(SBox).MaxDesiredHeight(65)
+                .Visibility_Lambda([this](){return Status.IsEmpty()?EVisibility::Collapsed:EVisibility::Visible;})
+                [SNew(SScrollBox)+SScrollBox::Slot()[SNew(STextBlock).AutoWrapText(true).Text_Lambda([this](){return T(Status);})]]]];
+        Sections->AddSlot().AutoHeight().Padding(8,14)[SNew(STextBlock).AutoWrapText(true)
+            .Visibility_Lambda([this](){return (VisibleCount || ShortcutCount)?EVisibility::Collapsed:EVisibility::Visible;})
+            .Text_Lambda([this](){return T(Favorites?TEXT("No matching favorites. Clear Favorites and pin a group from its header."):TEXT("No matching groups. Try a shorter name or choose a tab to clear the search."));})];
+        Header->AddSlot().AutoHeight().Padding(2,2,2,5)[SNew(SHorizontalBox)
+            +SHorizontalBox::Slot().VAlign(VAlign_Center)[SNew(STextBlock).Text(T(TEXT("VRL Stylized Tools"))).Font(FCoreStyle::GetDefaultFontStyle("Bold",12))]
+            +SHorizontalBox::Slot().AutoWidth()[SNew(SButton).Text(T(TEXT("Before / After")))
+                .ButtonColorAndOpacity(FLinearColor(.18f,.68f,1.25f))
+                .ToolTipText(T(TEXT("Compare this target, preview animation or rotate the key light.")))
+                .IsEnabled_Lambda([this](){return Target.IsValid() && !GEditor->PlayWorld;})
+                .OnClicked_Lambda([this](){if(Target.IsValid())OpenSplit(Target.Get());return FReply::Handled();})]];
         Header->AddSlot().AutoHeight().Padding(2)[SNew(STextBlock).Text_Lambda([this](){
-            return T(FString(TEXT("Target model     "))+(Target.IsValid()?Target->GetActorLabel():TEXT("None")));})];
+            return T(FString(TEXT("Target    "))+(Target.IsValid()?Target->GetActorLabel():TEXT("Select a character in the Outliner")));})];
         Header->AddSlot().AutoHeight()[SNew(SHorizontalBox)
             +SHorizontalBox::Slot().Padding(1)[SNew(SButton).Text(T(TEXT("Use selected model"))).HAlign(HAlign_Center)
                 .OnClicked_Lambda([this](){Preview(0);UseSelected();Pinned=Target.IsValid();return FReply::Handled();})]
@@ -1685,36 +1693,23 @@ public:
             +SHorizontalBox::Slot().Padding(1)[SNew(SButton).Text(T(TEXT("Clear target"))).HAlign(HAlign_Center)
                 .OnClicked_Lambda([this](){Preview(0);Pinned=false;Target.Reset();Mesh.Reset();Status.Empty();return FReply::Handled();})]];
         Header->AddSlot().AutoHeight().Padding(2)[SNew(STextBlock).AutoWrapText(true).Text_Lambda([this](){
-            return T(FString(Pinned?TEXT("Target pinned"):TEXT("Following current selection"))+(Debug?TEXT("  |  DEBUG"):TEXT("")));})];
+            return T(FString(Pinned?TEXT("Pinned to target"):TEXT("Following Outliner selection"))+(Debug?TEXT("  |  DEBUG"):TEXT("")));})];
         Header->AddSlot().AutoHeight().Padding(2)[SNew(SHorizontalBox)
             +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0,0,6,0)[SNew(STextBlock).Text(T(TEXT("Material to edit")))]
             +SHorizontalBox::Slot()[SNew(SComboButton).OnGetMenuContent(this,&SPanelTools::SlotsMenu)
                 .ButtonContent()[SNew(STextBlock).AutoWrapText(true).Text_Lambda([this](){return T(SlotText(Mesh.Get(),Slot));})]]];
-        Header->AddSlot().AutoHeight()[SNew(STextBlock).AutoWrapText(true).Text_Lambda([this](){return T(Status);})];
-        auto Tabs=SNew(SWrapBox).UseAllottedSize(true);
-        int32 Index=0;
-        for(const TCHAR* Name:{TEXT("Setup"),TEXT("Material"),TEXT("Character"),TEXT("Lighting"),TEXT("Rendering"),TEXT("Performance"),TEXT("Presets")})
-        {
-            const int32 I=Index++;
-            Tabs->AddSlot().Padding(1)[SNew(SButton).Text(T(Name)).HAlign(HAlign_Center)
-                .ButtonColorAndOpacity_Lambda([this,I](){return FSlateColor(Page==I?FLinearColor(.12f,.36f,.65f):FLinearColor::White);})
-                .OnClicked_Lambda([this,I](){Navigate(I);return FReply::Handled();})];
-        }
-        Header->AddSlot().AutoHeight().Padding(0,4)[Tabs];
-        Header->AddSlot().AutoHeight()[SNew(SHorizontalBox)
-            +SHorizontalBox::Slot()[SAssignNew(Search,SSearchBox).HintText(T(TEXT("Find a tool...")))
-                .OnTextChanged_Lambda([this](const FText& X){Query=X.ToString().TrimStartAndEnd();Scroll->ScrollToStart();})]
-            +SHorizontalBox::Slot().AutoWidth().Padding(3,0)[SNew(SCheckBox)
-                .IsChecked_Lambda([this](){return Favorites?ECheckBoxState::Checked:ECheckBoxState::Unchecked;})
-                .OnCheckStateChanged_Lambda([this](ECheckBoxState X){Favorites=X==ECheckBoxState::Checked;Scroll->ScrollToStart();})
-                [SNew(STextBlock).Text(T(TEXT("Favorites")))]]
-            +SHorizontalBox::Slot().AutoWidth()[SNew(SButton).Text(T(TEXT("Reset"))).OnClicked_Lambda([this](){Navigate(0);return FReply::Handled();})]];
+        BuildNavigation(Header);
         auto Box=SNew(SVerticalBox);
         TArray<int32> SectionOrder;
         auto Section=[this,Sections,&Box,&SectionOrder](int32 I,FString Name,FString Keywords,bool Open=true){
             Box=SNew(SVerticalBox);
-            // Unity ToolkitNavigation order, keeping related Unreal controls adjacent.
+            int32 GIndex=Groups.Num();
+            auto& Group=Groups.AddDefaulted_GetRef();
+            Group.Name=Name;Group.Tab=I;Group.Terms=Name+TEXT(" ")+Keywords+TEXT(" ")+TabLabel(I);
             static const TMap<FString,int32> Order={
+                {TEXT("0:Automatic Character Setup"),0},
+                {TEXT("0:Automated Character Validation"),1},
+                {TEXT("8:Animation & Comparison"),0},
                 {TEXT("1:Material Preview"),0},
                 {TEXT("1:Base Shading"),1},
                 {TEXT("1:Shadow Mask"),2},
@@ -1725,19 +1720,19 @@ public:
                 {TEXT("1:Skin Shading"),7},
                 {TEXT("1:Artistic Skin"),8},
                 {TEXT("1:Cloth Shading"),9},
-                {TEXT("1:Hair Transparency"),10},
-                {TEXT("1:Hair Shading"),11},
+                {TEXT("7:Hair Transparency"),1},
+                {TEXT("7:Hair Shading"),0},
                 {TEXT("1:MatCap"),12},
                 {TEXT("1:Rim Light"),13},
                 {TEXT("1:Outline"),14},
-                {TEXT("2:Eye Socket Lighting"),0},
-                {TEXT("2:Socket UV Regions"),1},
-                {TEXT("2:Face shading"),2},
-                {TEXT("2:Bangs Shadow"),3},
-                {TEXT("2:Dynamic Hair Shadow"),4},
-                {TEXT("2:Animation-driven outlines"),5},
+                {TEXT("2:Eye Socket Lighting"),1},
+                {TEXT("2:Socket UV Regions"),2},
+                {TEXT("2:Face shading"),0},
+                {TEXT("7:Bangs Shadow"),3},
+                {TEXT("7:Dynamic Hair Shadow"),4},
+                {TEXT("8:Animation-driven outlines"),5},
                 {TEXT("4:Rendering Debug View"),0},
-                {TEXT("4:Hair Transparency"),1},
+                {TEXT("4:Hair Transparency Pass"),1},
                 {TEXT("4:Contact Shadow"),2},
                 {TEXT("4:Stylized Color Grading"),3},
                 {TEXT("4:Stylized Bloom"),4},
@@ -1749,31 +1744,36 @@ public:
             int32 At=0;
             while(At<SectionOrder.Num() && SectionOrder[At]<=SortKey)++At;
             SectionOrder.Insert(SortKey,At);
-            Sections->InsertSlot(At).AutoHeight().Padding(0,5)[SNew(SExpandableArea).InitiallyCollapsed(!Open)
-                .Visibility_Lambda([this,I,Name,Keywords](){
-                    bool Show=Query.IsEmpty()?(Favorites || Page==I):(Name+TEXT(" ")+Keywords).Contains(Query);
-                    return Show && (!Favorites || Favorite(Name)) ? EVisibility::Visible:EVisibility::Collapsed;
-                })
+            TSharedPtr<SExpandableArea> Area;
+            Sections->InsertSlot(At).AutoHeight().Padding(0,3)[SAssignNew(Area,SExpandableArea)
+                .InitiallyCollapsed(!Open || (I==0 && Name!=TEXT("Automatic Character Setup")))
+                .HeaderPadding(FMargin(7,5)).Padding(FMargin(6,3,6,7))
+                .BorderBackgroundColor(FLinearColor(.13f,.18f,.24f)).BodyBorderBackgroundColor(FLinearColor(.065f,.07f,.08f))
+                .Visibility_Lambda([this,GIndex](){return Groups.IsValidIndex(GIndex) && Groups[GIndex].Visible?EVisibility::Visible:EVisibility::Collapsed;})
                 .HeaderContent()[SNew(SHorizontalBox)
-                    +SHorizontalBox::Slot()[SNew(STextBlock).Font(FCoreStyle::GetDefaultFontStyle("Bold",10)).Text(T(Name))]
+                    +SHorizontalBox::Slot()[SNew(STextBlock).Font(FCoreStyle::GetDefaultFontStyle("Bold",10)).AutoWrapText(true)
+                        .Text_Lambda([this,I,Name](){return T(Query.IsEmpty() && !Favorites?Name:FString(TabLabel(I))+TEXT("  /  ")+Name);})]
                     +SHorizontalBox::Slot().AutoWidth()[SNew(SButton).Text_Lambda([this,Name](){return T(Favorite(Name)?TEXT("Unpin"):TEXT("Pin"));})
-                        .OnClicked_Lambda([this,Name](){GConfig->SetBool(TEXT("VRLFavorites"),*Name,!Favorite(Name),GEditorPerProjectIni);GConfig->Flush(false,GEditorPerProjectIni);return FReply::Handled();})]]
+                        .OnClicked_Lambda([this,Name](){GConfig->SetBool(TEXT("VRLFavorites"),*Name,!Favorite(Name),GEditorPerProjectIni);GConfig->Flush(false,GEditorPerProjectIni);FilterTools(Query,false);return FReply::Handled();})]]
                 .BodyContent()[Box]];
+            Group.Area=Area;
         };
         auto Help=[&Box](FString S){Box->AddSlot().AutoHeight().Padding(2,4)[SNew(STextBlock).AutoWrapText(true).Text(T(S))];};
-        auto Button=[&Box](const TCHAR* Label,TFunction<void()> Fn){
+        auto Button=[this,&Box](const TCHAR* Label,TFunction<void()> Fn){
+            IndexControl(Label);
             Box->AddSlot().AutoHeight().Padding(2)[SNew(SButton).Text(T(Label)).HAlign(HAlign_Center)
                 .OnClicked_Lambda([Fn](){Fn();return FReply::Handled();})];};
 
         auto Field=[this,&Box](const TCHAR* Label,FName Param,float Min,float Max,int32 Channel=-1,bool SkinOnly=false)
         {
+            IndexControl(FString(Label)+TEXT(" ")+Param.ToString());
             const bool Highlight=Param==TEXT("SpecularStrength") || Param==TEXT("SpecularPower");
             Box->AddSlot().AutoHeight().Padding(2,3)
             [SNew(SHorizontalBox)
                 .Visibility_Lambda([this,Highlight](){return Highlight && (Read(TEXT("HairEnabled"),-1)>.5f || Read(TEXT("StylizedSpecular"),-1)>.5f) ? EVisibility::Collapsed : EVisibility::Visible;})
                 +SHorizontalBox::Slot().VAlign(VAlign_Center)[SNew(STextBlock).Text_Lambda([Title=T(Label)](){
                     return Title;
-                })]
+                }).AutoWrapText(true)]
                 +SHorizontalBox::Slot()[SNew(SSpinBox<float>).MinValue(Min).MaxValue_Lambda([this,Param,Max]()->TOptional<float>{
                     return Param==TEXT("Softness") && IsBody() ? .5f : Max;
                 }).Delta(Param==TEXT("ShadowSteps")?1.f:(Param==TEXT("SocketAngle") || Param==TEXT("MatCapRotation"))?.5f:.005f)
@@ -1786,12 +1786,15 @@ public:
                     .OnValueChanged_Lambda([this,Param,Channel](float V){Write(Param,Channel,V);})
                     .OnValueCommitted_Lambda([this,Param,Channel](float V,ETextCommit::Type){Write(Param,Channel,V);})
                 ]
+                +SHorizontalBox::Slot().AutoWidth().Padding(3,0,0,0)[ResetControl(Param,Channel,SkinOnly)]
+                +SHorizontalBox::Slot().AutoWidth().Padding(2,0,0,0)[Bookmark(Label,Param,Channel)]
             ];
         };
         if (FParse::Param(FCommandLine::Get(),TEXT("VRLSelectionTest"))) UseSelected();
         if (FParse::Param(FCommandLine::Get(),TEXT("VRLConversionTest"))) { UseSelected(); Apply(true); }
         if (FParse::Param(FCommandLine::Get(),TEXT("VRLBodyTest"))) { UseSelected(); Apply(true,true); }
         auto Swatch=[this,&Box](const TCHAR* Label,FName Key){
+            IndexControl(FString(Label)+TEXT(" ")+Key.ToString());
             auto Color=[this,Key](){
                 FLinearColor Value=FLinearColor::White;
                 if(auto* MI=Edited(Key)) MI->GetVectorParameterValue(FMaterialParameterInfo(Key),Value);
@@ -1825,25 +1828,41 @@ public:
                         Args.bOnlyRefreshOnOk=!LiveColor;
                         OpenColorPicker(Args);
                         return FReply::Handled();
-                    })[SNew(SColorBlock).Color_Lambda(Color).Size(FVector2D(80,16))]]];
+                    })[SNew(SColorBlock).Color_Lambda(Color).Size(FVector2D(80,16))]]
+                +SHorizontalBox::Slot().AutoWidth().Padding(3,0,0,0)[ResetControl(Key,-2)]
+                +SHorizontalBox::Slot().AutoWidth().Padding(2,0,0,0)[Bookmark(Label,Key,-2)]];
         };
 
-        Section(0,TEXT("Model Compatibility Checker"),TEXT("mesh slots scan UV overlap bones skeleton materials normals tangents"));
+        Section(0,TEXT("Automated Character Validation"),TEXT("Model Compatibility Checker auto fix mesh slots scan UV overlap bones skeleton materials normals tangents"));
         Help(TEXT("Scan the selected root and its attached meshes. Results use LOD 0 render data. UV sampling checks repeated UV0 per material, before any custom shader transforms."));
         auto DeepScan=SNew(SCheckBox).IsChecked(ECheckBoxState::Checked)[SNew(STextBlock).Text(T(TEXT("Sample UV overlap")))];
         Box->AddSlot().AutoHeight().Padding(2)[DeepScan];
         auto Results=SNew(SVerticalBox).Visibility_Lambda([this](){return ScanTarget.IsValid() && Target.Get()==ScanTarget.Get()?EVisibility::Visible:EVisibility::Collapsed;});
-        Button(TEXT("Scan Current Model"),[this,DeepScan,Results](){
+        Help(TEXT("Validate before repairing. Auto Fix checks the current root again and only repairs named empty slots with backups, missing bone bindings and stale lip calibration. Undo with Ctrl+Z. Review shading and transparency manually."));
+        auto Validate=[this,DeepScan,Results](bool Apply){
+            if(Apply && (GEditor->PlayWorld || !Target.IsValid() || Target->GetWorld()!=GEditor->GetEditorWorldContext().World())){
+                Status=TEXT("Select a character in the editor world and stop Play first.");return;
+            }
             Results->ClearChildren();ScanTarget=Target;
             if(!Target.IsValid()){Status=TEXT("Select the character root in the Outliner first.");return;}
             TArray<AActor*> Actors;
             Target->GetAttachedActors(Actors,true,true);Actors.Insert(Target.Get(),0);
             FVRLModelScan Report;
             bool Deep=DeepScan->IsChecked();
+            FVRLCharacterValidation Check;
+            int Repaired=0;
+            if(Apply){
+                Check.Run(Actors,Report,true);
+                Repaired=Check.Fixed;
+                if(Repaired)GEditor->RedrawLevelEditingViewports();
+            }
             Report.Run(Actors,Deep);
-            Status=TEXT("Scan complete. Scan again after edits.");
+            Check.Run(Actors,Report,false);
+            Status=FString::Printf(TEXT("%d fixable issues. Review the report below."),Check.Available);
             auto Summary=FString::Printf(TEXT("%s  /  %d meshes, %d slots, %d materials\n%d errors   %d warnings   %d notes   |   UV sampling %s"),
                 *Target->GetActorLabel(),Report.Meshes,Report.Slots,Report.Materials,Report.Counts[0],Report.Counts[1],Report.Counts[2],Deep?TEXT("on"):TEXT("off"));
+            Summary+=FString::Printf(TEXT("\n%d fixable issues"),Check.Available);
+            if(Apply)Summary+=FString::Printf(TEXT("   |   %d repaired and rescanned"),Repaired);
             Results->AddSlot().AutoHeight().Padding(2,5)[SNew(STextBlock).AutoWrapText(true).Text(T(Summary))];
             for(auto& N:Report.Notes){
                 auto* Part=N.Part.Get();
@@ -1869,13 +1888,15 @@ public:
                         Status=TEXT("Root pinned. ")+SlotText(P,Slot);
                         return FReply::Handled();})];
             }
-        });
+        };
+        Button(TEXT("Validate Character"),[Validate](){Validate(false);});
+        Button(TEXT("Auto Fix and Revalidate"),[Validate](){Validate(true);});
         Box->AddSlot().AutoHeight()[Results];
         Section(0,TEXT("Automatic Character Setup"),TEXT("auto detect skin face hair eye cloth setup"));
         Help(TEXT("Select one character root. Preview material and slot names first. Setup converts recognized slots, syncs skin and assigns hair, eye and cloth shading. Unknown slots and conflicting backups stay unchanged. Use dedicated slots for eyes. Shared atlases need manual UV masks."));
         Button(TEXT("Preview Detected Slots"),[this](){Batch(EVRLBatch::Inspect);});
         Button(TEXT("Apply Automatic Character Setup"),[this](){Batch(EVRLBatch::Setup);});
-        Help(TEXT("Check the result before Save All. Calibrate Face SDF separately. Enable Hair Transparency in Rendering for dedicated bangs and eye features."));
+        Help(TEXT("Check the result before Save All. Calibrate Face SDF separately. Enable Hair Transparency Pass in Rendering for dedicated bangs and eye features."));
         Section(0,TEXT("Apply Toon"),TEXT("model setup batch convert original restore comparison cool warm body"));
         Help(TEXT("A pinned root includes its attached meshes. Unpin to use all selected Outliner roots. Opaque, Masked and Translucent slots share one instance per source. Translucent opacity uses Albedo alpha multiplied by Base Tint alpha. Check separate opacity maps manually."));
         Button(TEXT("Apply Toon to selected models"),[this](){Batch(EVRLBatch::Apply);});
@@ -1905,6 +1926,7 @@ public:
         Button(TEXT("Apply Toon to This Slot"),[this](){Apply();if(Current()) Navigate(1);});
         Button(TEXT("Apply Body Skin to This Slot"),[this](){Apply(false,true);if(IsBody()) Navigate(1);});
         auto BrowOptions=[this,&Box](FName Key,const TCHAR* Title,TArray<FString> Options){
+            IndexControl(Title);
             Box->AddSlot().AutoHeight()[SNew(STextBlock).Text(T(Title))];
             auto Row=SNew(SHorizontalBox);
             Box->AddSlot().AutoHeight()[Row];
@@ -2066,7 +2088,7 @@ public:
         Field(TEXT("Bloom Contribution"),TEXT("GlowContribution"),0,2);
         Help(TEXT("Black pixels stay dark. A white map lights the entire material. For a halo, enable Rendering > Stylized Bloom > Emission Only. Set Contribution to zero to keep the surface bright without feeding that halo."));
         Box=EmissionParent;
-        Section(1,TEXT("Hair Transparency"),TEXT("eyebrows bangs reveal UV region picker"));
+        Section(7,TEXT("Hair Transparency"),TEXT("eyebrows bangs reveal UV region picker"));
         Help(TEXT("Enable Rendering > Hair Transparency. Set fringe slots to Bangs. Choose one feature per dedicated material. For a shared atlas, select UV Regions or Painted Mask before saving."));
         const TCHAR* Types[]={TEXT("Off"),TEXT("Bangs"),TEXT("Feature"),TEXT("Eyebrow"),TEXT("Eyelash"),TEXT("Eyeliner"),TEXT("Iris"),TEXT("Highlight"),TEXT("Sclera")};
         for(int Row=0;Row<3;Row++){
@@ -2157,7 +2179,7 @@ public:
         Button(TEXT("Use Selected Cloth Mask"),[this](){AssignSurfaceTexture(TEXT(""),TEXT("ClothMask"));});
         Button(TEXT("Clear Cloth Mask"),[this](){AssignSurfaceTexture(TEXT("White"),TEXT("ClothMask"));});
         Help(TEXT("Roughness widens reflections. Anisotropy stretches them along UVs. Try 0 and 90 degrees on Silk. Pick a linear texture in the Content Browser. White or empty applies cloth. Black keeps the original highlights."));
-        Section(1,TEXT("Hair Shading"),TEXT("strand highlights anisotropic flow mask ring secondary breakup"));
+        Section(7,TEXT("Hair Shading"),TEXT("strand highlights anisotropic flow mask ring secondary breakup"));
         Help(TEXT("Choose a hair slot and apply Toon. Highlights follow the camera and Lighting > Light XYZ. Use local Z for upright strands. Shared instances affect all matching slots."));
         Box->AddSlot().AutoHeight()[SNew(SCheckBox)
             .IsEnabled_Lambda([this](){return Current()!=nullptr;})
@@ -2445,9 +2467,12 @@ public:
         Field(TEXT("Deformation influence"),TEXT("DeformationInfluence"),0,1);
         Field(TEXT("Minimum dynamic width"),TEXT("OutlineMinWidth"),0,5);
         Field(TEXT("Maximum dynamic width"),TEXT("OutlineMaxWidth"),0,5);
-        Help(TEXT("Enable animation-driven outlines in Character first. Stretch widens the line and compression narrows it. Zero influence keeps the base width."));
+        Help(TEXT("Enable animation-driven outlines in Motion first. Stretch widens the line and compression narrows it. Zero influence keeps the base width."));
         Button(TEXT("Remove Outline"),[this](){SetOutline(false);});
-        Section(2,TEXT("Animation-driven outlines"),TEXT("skeletal deformation dynamic strain stretch compression width"));
+        Section(8,TEXT("Animation & Comparison"),TEXT("before after split shadow comparison animation preview controller clips freeze pose light rotation additive base pose"));
+        Help(TEXT("Select the character root. Open Before / After and choose a clip in Animation Preview Controller. Freeze a frame and use Shadow Comparison to rotate the light across the face."));
+        Button(TEXT("Open Animation & Comparison"),[this](){if(Target.IsValid() && !GEditor->PlayWorld)OpenSplit(Target.Get());else Status=TEXT("Select a character root in edit mode.");});
+        Section(8,TEXT("Animation-driven outlines"),TEXT("skeletal deformation dynamic strain stretch compression width"));
         Help(TEXT("Select the character root. Enable adds missing VRL outlines to skeletal Toon slots and sets influence to 1. Other overlays are preserved. CPU skinning samples bone animation only."));
         Button(TEXT("Enable animation-driven outlines on selected model"),[this](){SetSampling(true);});
         Button(TEXT("Disable sampling and keep outlines"),[this](){SetSampling(false);});
@@ -2470,7 +2495,7 @@ public:
         Button(TEXT("Capture current pose as reference"),[this](){if(auto* S=Sampler())S->CaptureReferencePose();});
         Button(TEXT("Reset reference pose"),[this](){if(auto* S=Sampler())S->ResetReferencePose();});
 
-        Section(2,TEXT("Bangs Shadow"),TEXT("hair fringe light shadow bake bangs shadow blending multiply min unified artistic overlap protection"));
+        Section(7,TEXT("Bangs Shadow"),TEXT("hair fringe light shadow bake bangs shadow blending multiply min unified artistic overlap protection"));
         Help(TEXT("Choose the character root and calibrated Body Skin slot. All matching slots cast together. Use a separate material for rear hair if it shares the bangs material."));
         Box->AddSlot().AutoHeight()[SNew(SHorizontalBox)
             +SHorizontalBox::Slot()[SNew(STextBlock).Text(T(TEXT("Bangs material")))]
@@ -2505,7 +2530,7 @@ public:
         Box->AddSlot().AutoHeight().Padding(2,3)[SNew(STextBlock).AutoWrapText(true).Text_Lambda([this](){
             if(!IsBody())return T(TEXT("Choose the face Body Skin material to edit shadow blending."));
             if(FringeMode() && (!FaceFrame() || Read(TEXT("FaceWeight"),-1)<=0 || Read(TEXT("FaceEnabled"),-1)<.5f))
-                return T(TEXT("Calibrate Face SDF and raise Shadow Strength in Character > Face shading to blend shadows."));
+                return T(TEXT("Calibrate Face SDF and raise Shadow Strength in Face & Eyes > Face shading to blend shadows."));
             return T(BlendHint(FringeMode()));
         })];
         Swatch(TEXT("Shadow Tint"),TEXT("FringeTint"));
@@ -2524,7 +2549,7 @@ public:
             else {Preview(12);Status=TEXT("White = shadow. Use front lighting. Click Final to exit.");}
         });
         Button(TEXT("Final"),[this](){Preview(0);});
-        Section(2,TEXT("Dynamic Hair Shadow"),TEXT("bangs fringe animation live"));
+        Section(7,TEXT("Dynamic Hair Shadow"),TEXT("bangs fringe animation live"));
         Help(TEXT("Bind the selected bangs material in a neutral pose. Rebind after changing slots or meshes. Use a separate face material per character."));
         Button(TEXT("Bind Dynamic Hair"),[this](){BindDynamicHair(HairMatches(BangsMaterial()));});
         Box->AddSlot().AutoHeight()[SNew(STextBlock).AutoWrapText(true).Text_Lambda([this](){
@@ -2739,6 +2764,7 @@ public:
             auto* F=FaceFrame();return F?T(FString::Printf(TEXT("%d mouth shapes | Preview: %s"),F->MouthCount(),*F->PreviewMouthName().ToString())):T(TEXT("Calibrate Face SDF first."));
         })];
         auto MouthField=[this,&Box](const TCHAR* Label,float UVRLFaceFrame::*Key,float Max){
+            IndexControl(Label);
             Box->AddSlot().AutoHeight()[SNew(SHorizontalBox)
                 +SHorizontalBox::Slot()[SNew(STextBlock).Text(T(Label))]
                 +SHorizontalBox::Slot()[SNew(SSpinBox<float>).MinValue(0.f).MaxValue(Max).Delta(.005f)
@@ -2864,12 +2890,12 @@ public:
             +SHorizontalBox::Slot()[SNew(SSpinBox<int32>).MinValue(2).MaxValue(128).Value_Lambda([this](){return CheckerTiles;})
                 .OnValueChanged_Lambda([this](int32 N){CheckerTiles=N;SyncView(0);if(GEditor)GEditor->RedrawLevelEditingViewports();})]];
         Box->AddSlot().AutoHeight().Padding(2)[SNew(STextBlock).AutoWrapText(true).Text_Lambda([this](){return T(Views[ViewIndex].Hint);})];
-        Section(4,TEXT("Hair Transparency"),TEXT("bangs eyebrows feature reveal"));
+        Section(4,TEXT("Hair Transparency Pass"),TEXT("bangs eyebrows feature reveal"));
         Box->AddSlot().AutoHeight()[SNew(SCheckBox)
             .IsChecked_Lambda([this](){return Inner.IsValid() && Inner->bHairTransparency ? ECheckBoxState::Checked:ECheckBoxState::Unchecked;})
             .OnCheckStateChanged_Lambda([this](ECheckBoxState V){ToggleScreenEffect(&AVRLInnerOutline::bHairTransparency,V);})
             [SNew(STextBlock).Text(T(TEXT("Hair Transparency")))]];
-        Help(TEXT("In Material > Hair Transparency assign Bangs to the fringe and a feature type to each eye or brow slot. Set Inner Outline > Debug View to Final. Save the level to keep changes."));
+        Help(TEXT("In Hair > Hair Transparency assign Bangs to the fringe and a feature type to each eye or brow slot. Set Inner Outline > Debug View to Final. Save the level to keep changes."));
         Section(4,TEXT("Contact Shadow"),TEXT("depth ray collar shadow"));
         Box->AddSlot().AutoHeight()[SNew(SCheckBox)
             .IsChecked_Lambda([this](){return Inner.IsValid() && Inner->bContactShadow ? ECheckBoxState::Checked:ECheckBoxState::Unchecked;})
@@ -2994,6 +3020,47 @@ public:
         Button(TEXT("Save Skin Preset"),[this](){Style(true);});
         Button(TEXT("Load Skin Preset"),[this](){Style(false);});
 
+        Sections->InsertSlot(0).AutoHeight()[SAssignNew(Shortcuts,SVerticalBox)];
+        FilterTools(FString());
+        CaptureTestLayout();
+        if(FParse::Param(FCommandLine::Get(),TEXT("VRLNavigationTest"))){
+            bool Good=true;
+            const bool Old=Basic;
+            for(bool Simple:{false,true}){
+                Basic=Simple;
+                for(int I=0;I<9;++I){Navigate(I);Good&=VisibleCount>0;}
+            }
+            Navigate(0);
+            FilterTools(TEXT("hair transparency"));Good&=VisibleCount>=2;
+            FilterTools(TEXT("Lip Motion Strength"));Good&=VisibleCount==1;
+            FilterTools(TEXT("HairRingSoftness"));Good&=VisibleCount==1;
+            FilterTools(TEXT("not-a-vrl-parameter"));Good&=VisibleCount==0;
+            Basic=Old;Navigate(0);
+            auto SavedPins=SavedControls;
+            if(Controls.Num()){
+                SavedControls.Reset();
+                SavedControls.Add(Controls[0].Id);
+                Favorites=true;
+                FilterTools(FString());
+                Good&=ShortcutCount==1;
+                FilterTools(TEXT("not-a-vrl-parameter"));
+                Good&=ShortcutCount==0;
+                SavedControls=MoveTemp(SavedPins);
+                Navigate(0);
+            }else Good=false;
+            for(auto& G:Groups)if(G.Name==TEXT("Normal Editing")){
+                if(auto Area=G.Area.Pin()){
+                    const bool Expanded=Area->IsExpanded();
+                    Area->SetExpanded(false);
+                    FilterTools(G.Name);
+                    Good&=Area->IsExpanded();
+                    FilterTools(FString());
+                    Good&=!Area->IsExpanded();
+                    Area->SetExpanded(Expanded);
+                }else Good=false;
+            }
+            UE_LOG(LogTemp,Display,TEXT("VRL navigation and favorites %s, %d groups"),Good?TEXT("PASS"):TEXT("FAIL"),Groups.Num());
+        }
         if(FParse::Param(FCommandLine::Get(),TEXT("VRLOutlineTest")))
         {
             UseSelected();
@@ -3182,7 +3249,8 @@ public:
                 Pick(Item);
                 if(!IsBody()) continue;
                 SlotsMenu();
-                for(int32 I=0;I<7;I++) Navigate(I);
+                for(int32 I=0;I<9;I++) Navigate(I);
+                Navigate(0);
                 for(int32 I=1;I<=6;I++)
                 {
                     Preview(I);

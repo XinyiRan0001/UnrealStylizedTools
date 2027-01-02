@@ -193,7 +193,7 @@ class SVRLSplitImage final: public SLeafWidget {
                         if(Data.Num()<24 || FVector(Data[16],Data[17],Data[18]).IsNearlyZero())continue;
                         if(Warning.IsEmpty()){
                             if(Preview>.5f)Warning=TEXT("Set Material Preview to Final.");
-                            else if(Weight<=0)Warning=TEXT("Enable Face SDF and raise Shadow Strength in Character > Face shading.");
+                            else if(Weight<=0)Warning=TEXT("Enable Face SDF and raise Shadow Strength in Face & Eyes > Face shading.");
                             else if(Enabled<.5f || Strength<=0)Warning=TEXT("Enable Bangs Shadow and raise its strength. Bind Dynamic Hair or assign a baked mask.");
                         }
                         auto& Cached=FaceCopies.FindOrAdd(Styled);
